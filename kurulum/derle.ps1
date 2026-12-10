@@ -27,7 +27,8 @@ Write-Output ("== Hazır: {0} ({1:N1} MB)" -f $cikti, ((Get-Item $cikti).Length 
 if ($Yayinla) {
     $etiket = "v$surum"
     $notlar = Join-Path $PSScriptRoot "surum-notu.md"
-    gh release view $etiket *> $null
+    # (PowerShell 5.1'de gh'nin hata çıktısı betiği durdurmasın diye cmd üzerinden soruluyor.)
+    cmd /c "gh release view $etiket >nul 2>nul"
     if ($LASTEXITCODE -eq 0) {
         gh release upload $etiket $cikti --clobber
     } else {
