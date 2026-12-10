@@ -8,7 +8,8 @@ sesli oda + ekran paylaşımı uygulaması. Sunucuya katılım: isim + 32 karakt
 ## Durum (2026-12-10)
 - Proje klasörü ve mimari taslak oluşturuldu.
 - Kuruldu (winget): Git 2.56.1, GitHub CLI 2.106.1, Rust 1.100.1 (stable-msvc), VS 2022 Build Tools (C++).
-- GitHub'a henüz giriş yapılmadı (`gh auth login` kullanıcı yapacak). git user.name/email ayarlı değil.
+- GitHub: `Wiblegon` hesabıyla giriş yapıldı (Claude uygulamasının terminalinde; uygulama ayrı %APPDATA% kullanıyor).
+- Git kimliği: Wiblegon / noreply e-posta. Repo (gizli): https://github.com/Wiblegon/ses-yayin-sunucu
 - Donanım: Ryzen 7 8845HS, RTX 4060 Laptop (NVENC AV1 var), 15 GB RAM.
 
 ## Kararlar
@@ -18,7 +19,7 @@ sesli oda + ekran paylaşımı uygulaması. Sunucuya katılım: isim + 32 karakt
 
 ## Sıradaki adım
 1. ~~Kurulum: Git, GitHub CLI, Rust, VS Build Tools~~ (tamam)
-2. `gh auth login` (kullanıcı kendisi yapacak), repo oluşturma.
+2. ~~GitHub girişi ve repo~~ (tamam)
 3. Faz 1: P2P bağlantı prototipi.
 
 ## Sonraya bırakılanlar
