@@ -45,6 +45,16 @@ enum Komut {
     },
     /// Faz 1 testi: DHT buluşma + bağlantı + yanlış şifre reddi.
     OzTest,
+    /// Faz 4 testi: host devri (düzgün çıkış, çökme), iki host yarışı, host olamayanların beklemesi.
+    DevirTest,
+    /// (Test için) Sessiz host: ses cihazı açmadan odaya katılır ve öldürülene kadar bekler.
+    #[command(hide = true)]
+    HostCalistir {
+        #[arg(long)]
+        ad: String,
+        #[arg(long)]
+        sifre: String,
+    },
 }
 
 #[tokio::main]
@@ -69,8 +79,24 @@ async fn main() -> Result<()> {
         Komut::Cihazlar => cihazlar().await,
         Komut::SesOzTest { kisi } => ses_oz_test(kisi).await,
         Komut::OzTest => oz_test().await,
+        Komut::DevirTest => devir::calistir().await,
+        Komut::HostCalistir { ad, sifre } => {
+            let o = OdaOturumu::katil(KatilmaAyari {
+                ad,
+                sifre,
+                takma_ad: "CokenHost".into(),
+                host_olabilir: true,
+                ses_aygitlari: false,
+            })
+            .await?;
+            println!("HAZIR {}", if o.host_mu() { "host" } else { "uye" });
+            std::future::pending::<()>().await;
+            Ok(())
+        }
     }
 }
+
+mod devir;
 
 async fn katil(ayar: KatilmaAyari) -> Result<()> {
     println!("Odaya katılınıyor (anahtar türetme + DHT birkaç saniye sürer)...");
@@ -92,7 +118,9 @@ async fn katil(ayar: KatilmaAyari) -> Result<()> {
             o = olaylar.recv() => match o {
                 Ok(OdaOlayi::Katildi(ad)) => println!("+ {ad} katıldı"),
                 Ok(OdaOlayi::Ayrildi(ad)) => println!("- {ad} ayrıldı"),
-                Ok(OdaOlayi::HostAyrildi) => println!("! Host ayrıldı (otomatik host devri Faz 4'te gelecek)"),
+                Ok(OdaOlayi::HostDegisti { ad, ben: true }) => println!("★ Artık host sensin (önceki host ayrıldı ya da oda boştu) [{ad}]"),
+                Ok(OdaOlayi::HostDegisti { ad, ben: false }) => println!("★ Host: {ad}"),
+                Ok(OdaOlayi::HostAraniyor) => println!("… Odada host yok, host olabilen biri bekleniyor"),
                 Ok(OdaOlayi::Bilgi(m)) => println!("· {m}"),
                 Err(_) => {}
             },
@@ -112,7 +140,7 @@ async fn katil(ayar: KatilmaAyari) -> Result<()> {
 
 fn yardim() {
     println!(
-        "Komutlar: liste | ses <ad> <0-500> | mik (mikrofonu aç/kapat) | sagir (sesi aç/kapat) | cik"
+        "Komutlar: liste | ses <ad> <0-500> | mik (mikrofonu aç/kapat) | sagir (sesi aç/kapat) | host (host olabilirim aç/kapat) | cik"
     );
 }
 
@@ -140,6 +168,11 @@ fn komut_isle(oda: &OdaOturumu, satir: &str) -> bool {
             let s = !oda.motor().sagir_mi();
             oda.sagir_yap(s);
             println!("Ses {}", if s { "KAPALI (sağır)" } else { "açık" });
+        }
+        ["host"] => {
+            let o = !oda.host_olabilir_mi();
+            oda.host_olabilir_ayarla(o);
+            println!("Host olabilenler listesinde: {}", if o { "EVET" } else { "hayır" });
         }
         ["cik"] | ["q"] => return false,
         _ => yardim(),

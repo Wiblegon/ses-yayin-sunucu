@@ -1,21 +1,29 @@
-//! Oda oturumu: odaya katılma, host olma, üye listesi, üyeler arası doğrudan bağlantı ve ses.
+//! Oda oturumu: odaya katılma, host olma, host devri, üye listesi, üyeler arası doğrudan bağlantı ve ses.
 //!
 //! Dağıtım (karma model):
 //! - Odada ≤ 8 kişi: herkes sesini herkese doğrudan gönderir (en düşük gecikme).
 //! - Daha kalabalık: herkes sesini host'a gönderir, host diğerlerine iletir (karıştırmadan).
+//!
+//! Host devri:
+//! - Host düzgün ayrılırsa halefini herkese bildirir, herkes ona geçer.
+//! - Host çökerse (~5 sn sessizlik) herkes aynı listeden aynı halefi seçer: katılma sırasına göre
+//!   "host olabilir" işaretli ilk kişi. Halef host olur, diğerleri ona bağlanır.
+//! - İki kişi aynı anda host olursa (yarış), DHT kaydını gören taraflardan kimliği büyük olan
+//!   küçük olana teslim olur; kendi üyelerini de oraya yönlendirir.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use iroh::EndpointId;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
-use crate::ag::{self, Dugum, Eslesme};
+use crate::ag::{self, Dugum};
 use crate::bulusma::{Bulusma, YENILEME_ARALIGI};
 use crate::oda::OdaAnahtari;
 use crate::ses::aygit::{self, SesAygitlari};
@@ -24,6 +32,12 @@ use crate::ses::{KisaId, SesMotoru, kisa_id};
 /// Bu sayıya kadar (dahil) herkes herkese doğrudan gönderir.
 pub const DOGRUDAN_SINIR: usize = 8;
 const PING_ARALIGI: Duration = Duration::from_secs(2);
+/// Bağlanan taraf ilk mesajını bu sürede göndermeli.
+const ILK_MESAJ_SURESI: Duration = Duration::from_secs(10);
+/// Halef, host olduğunu üstlenene kadar gelen "host arıyorum" bağlantılarını bu kadar bekletir.
+const HALEF_BEKLEME: Duration = Duration::from_secs(10);
+/// Odada host yokken (ve ben host olamıyorsam) DHT'ye bakma aralığı.
+const HOST_ARAMA_ARALIGI: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Dagitim {
@@ -36,11 +50,21 @@ pub struct UyeOzet {
     pub id: EndpointId,
     pub ad: String,
     pub host: bool,
+    pub host_olabilir: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum Kontrol {
+    /// Bağlanan → karşı taraf, ilk mesaj: "seni host olarak arıyorum".
+    Merhaba { host_olabilir: bool },
+    /// Bağlanan → karşı taraf, ilk mesaj: "üyeler arası doğrudan ses bağlantısı".
+    Es,
+    /// Host → üyeler: güncel liste.
     Durum { uyeler: Vec<UyeOzet>, dagitim: Dagitim },
+    /// Üye → host: "host olabilenler" listesinde olup olmadığım değişti.
+    HostOlabilir(bool),
+    /// Host → üyeler: artık host bu kişi (None: kimse yok, kendiniz bakın).
+    HostDegisti(Option<EndpointId>),
     Ping(u64),
     Pong(u64),
 }
@@ -49,7 +73,10 @@ enum Kontrol {
 pub enum OdaOlayi {
     Katildi(String),
     Ayrildi(String),
-    HostAyrildi,
+    /// Yeni host (adı); `ben` = host artık benim.
+    HostDegisti { ad: String, ben: bool },
+    /// Host yok ve ben host olamıyorum: bekleniyor.
+    HostAraniyor,
     Bilgi(String),
 }
 
@@ -59,6 +86,7 @@ pub struct UyeGorunum {
     pub id: EndpointId,
     pub ad: String,
     pub host: bool,
+    pub host_olabilir: bool,
     pub ben: bool,
     pub konusuyor: bool,
     /// Sesi: 0-500 (%).
@@ -71,7 +99,7 @@ pub struct KatilmaAyari {
     pub ad: String,
     pub sifre: String,
     pub takma_ad: String,
-    /// "Host olabilenler" listesinde miyim?
+    /// "Host olabilenler" listesinde miyim? (Odaya girdikten sonra da değiştirilebilir.)
     pub host_olabilir: bool,
     /// Mikrofon/hoparlör açılsın mı (testlerde kapalı).
     pub ses_aygitlari: bool,
@@ -80,24 +108,37 @@ pub struct KatilmaAyari {
 struct Baglanti {
     conn: Connection,
     ad: String,
-    /// Host tarafında: bu üyeye kontrol mesajı göndermek için.
+    /// Host tarafında: bu üyeye kontrol mesajı göndermek için. `None` = üyeler arası doğrudan bağlantı.
     kontrol: Option<mpsc::UnboundedSender<Kontrol>>,
+    host_olabilir: bool,
 }
 
 struct Durum {
+    host_id: Option<EndpointId>,
+    /// Her rol değişiminde artar; eski görevler yeni duruma karışmasın.
+    nesil: u64,
     uyeler: Vec<UyeOzet>,
+    /// Host tarafında: üyelerin katılma sırası (halef seçimi bu sıraya göre).
+    sira: Vec<EndpointId>,
     dagitim: Dagitim,
     baglantilar: HashMap<EndpointId, Baglanti>,
     host_rtt: Option<Duration>,
+    ben_host_olabilir: bool,
+    /// Üye tarafında: host'a mesaj göndermek için.
+    host_kontrol: Option<mpsc::UnboundedSender<Kontrol>>,
 }
 
 struct Ic {
     dugum: Dugum,
     motor: SesMotoru,
-    host_id: EndpointId,
+    bulusma: Bulusma,
+    takma_ad: String,
     durum: Mutex<Durum>,
     olay: broadcast::Sender<OdaOlayi>,
     gorevler: Mutex<Vec<JoinHandle<()>>>,
+    /// Sadece host iken çalışan görevler (DHT yenileme, çakışma denetimi).
+    host_gorevleri: Mutex<Vec<JoinHandle<()>>>,
+    ayriliyor: AtomicBool,
 }
 
 pub struct OdaOturumu {
@@ -109,57 +150,38 @@ pub struct OdaOturumu {
 
 impl OdaOturumu {
     /// Odaya katılır: canlı host varsa ona bağlanır, yoksa (izin varsa) host olur.
+    /// Host yoksa ve host olamıyorsam, biri host olana kadar bekler.
     pub async fn katil(ayar: KatilmaAyari) -> Result<Self> {
         let oda = OdaAnahtari::turet(&ayar.ad, &ayar.sifre)?;
         let dugum = Dugum::baslat(oda.clone(), &ayar.takma_ad).await?;
         dugum.hazir().await;
-        let bulusma = Bulusma::yeni(oda)?;
         let motor = SesMotoru::yeni(&dugum.id())?;
         let (olay, _) = broadcast::channel(256);
 
-        // Host'u bul ya da host ol.
-        let (host_id, host_eslesme) = loop {
-            let kayit = bulusma.host_oku().await?;
-            if let Some(k) = kayit.filter(|k| k.taze_mi() && k.host != dugum.id()) {
-                match dugum.baglan(k.host).await {
-                    Ok(e) => break (k.host, Some(e)),
-                    Err(e) => tracing::warn!("kayıttaki host'a bağlanılamadı: {e:#}"),
-                }
-            }
-            if ayar.host_olabilir {
-                bulusma.host_yaz(dugum.id()).await?;
-                break (dugum.id(), None);
-            }
-            tokio::time::sleep(Duration::from_secs(5)).await;
-        };
-
-        let ben_host = host_id == dugum.id();
         let ic = Arc::new(Ic {
             motor: motor.clone(),
-            host_id,
+            bulusma: Bulusma::yeni(oda)?,
+            takma_ad: ayar.takma_ad.trim().to_string(),
             durum: Mutex::new(Durum {
-                uyeler: if ben_host {
-                    vec![UyeOzet { id: dugum.id(), ad: ayar.takma_ad.trim().to_string(), host: true }]
-                } else {
-                    Vec::new()
-                },
+                host_id: None,
+                nesil: 0,
+                uyeler: Vec::new(),
+                sira: Vec::new(),
                 dagitim: Dagitim::Dogrudan,
                 baglantilar: HashMap::new(),
                 host_rtt: None,
+                ben_host_olabilir: ayar.host_olabilir,
+                host_kontrol: None,
             }),
             dugum,
             olay,
             gorevler: Mutex::new(Vec::new()),
+            host_gorevleri: Mutex::new(Vec::new()),
+            ayriliyor: AtomicBool::new(false),
         });
 
-        // Gelen bağlantıları kabul et (host: yeni üyeler, üye: diğer üyelerden doğrudan bağlantılar).
         ic.gorev(kabul_dongusu(ic.clone()));
-
-        if ben_host {
-            ic.gorev(host_kaydi_yenile(bulusma, ic.dugum.id()));
-        } else if let Some(e) = host_eslesme {
-            host_baglantisi(ic.clone(), e);
-        }
+        genel_arama(ic.clone(), Vec::new()).await?;
 
         let (aygitlar, mik, hop) = if ayar.ses_aygitlari {
             let a = aygit::baslat(motor)?;
@@ -177,7 +199,11 @@ impl OdaOturumu {
     }
 
     pub fn host_mu(&self) -> bool {
-        self.ic.host_id == self.ic.dugum.id()
+        self.ic.ben_host()
+    }
+
+    pub fn host_id(&self) -> Option<EndpointId> {
+        self.ic.durum.lock().expect("kilit").host_id
     }
 
     pub fn olaylar(&self) -> broadcast::Receiver<OdaOlayi> {
@@ -194,6 +220,25 @@ impl OdaOturumu {
 
     pub fn host_rtt(&self) -> Option<Duration> {
         self.ic.durum.lock().expect("kilit").host_rtt
+    }
+
+    pub fn host_olabilir_mi(&self) -> bool {
+        self.ic.durum.lock().expect("kilit").ben_host_olabilir
+    }
+
+    /// "Host olabilenler" listesine kendimi ekler/çıkarırım.
+    pub fn host_olabilir_ayarla(&self, olabilir: bool) {
+        let ic = &self.ic;
+        let host_kontrol = {
+            let mut d = ic.durum.lock().expect("kilit");
+            d.ben_host_olabilir = olabilir;
+            d.host_kontrol.clone()
+        };
+        if ic.ben_host() {
+            ic.durum_yayinla();
+        } else if let Some(k) = host_kontrol {
+            let _ = k.send(Kontrol::HostOlabilir(olabilir));
+        }
     }
 
     pub fn uyeler(&self) -> Vec<UyeGorunum> {
@@ -214,6 +259,7 @@ impl OdaOturumu {
                     id: u.id,
                     ad: u.ad.clone(),
                     host: u.host,
+                    host_olabilir: if u.id == ben { d.ben_host_olabilir } else { u.host_olabilir },
                     ben: u.id == ben,
                     konusuyor: if u.id == ben {
                         !self.ic.motor.mikrofon_kapali_mi() && self.ic.motor.mikrofon_seviyesi() > 0.003
@@ -244,42 +290,117 @@ impl OdaOturumu {
         self.ic.motor.sagir_yap(sagir);
     }
 
+    /// Odadan düzgünce ayrılır. Host isem halefimi herkese bildiririm.
     pub async fn ayril(self) {
-        let gorevler = std::mem::take(&mut *self.ic.gorevler.lock().expect("kilit"));
-        for g in gorevler {
+        let ic = &self.ic;
+        ic.ayriliyor.store(true, Ordering::SeqCst);
+        if ic.ben_host() {
+            let (halef, uyeler) = {
+                let d = ic.durum.lock().expect("kilit");
+                (halef_sec(&d.uyeler, &[ic.dugum.id()]), d.uye_kontrolleri())
+            };
+            for k in uyeler {
+                let _ = k.send(Kontrol::HostDegisti(halef));
+            }
+            // Mesajlar yola çıksın.
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        ic.host_gorevlerini_durdur();
+        for g in std::mem::take(&mut *ic.gorevler.lock().expect("kilit")) {
             g.abort();
         }
         let baglantilar: Vec<Connection> = {
-            let d = self.ic.durum.lock().expect("kilit");
+            let d = ic.durum.lock().expect("kilit");
             d.baglantilar.values().map(|b| b.conn.clone()).collect()
         };
         for c in baglantilar {
             c.close(0u32.into(), b"ayrildi");
         }
-        self.ic.dugum.kapat().await;
+        ic.dugum.kapat().await;
     }
+}
+
+impl Durum {
+    fn uye_kontrolleri(&self) -> Vec<mpsc::UnboundedSender<Kontrol>> {
+        self.baglantilar.values().filter_map(|b| b.kontrol.clone()).collect()
+    }
+
+    /// Bağlantı ekler; aynı kişiyle eski bir bağlantı varsa kapatır.
+    fn baglanti_ekle(&mut self, id: EndpointId, b: Baglanti) {
+        if let Some(eski) = self.baglantilar.insert(id, b) {
+            let yeni = &self.baglantilar[&id].conn;
+            if eski.conn.stable_id() != yeni.stable_id() {
+                eski.conn.close(0u32.into(), b"yenilendi");
+            }
+        }
+    }
+
+    /// Bağlantıyı sadece hâlâ aynı bağlantıysa siler (yenisiyle değiştirilmişse dokunmaz).
+    fn baglanti_sil(&mut self, id: &EndpointId, conn: &Connection) -> Option<Baglanti> {
+        if self.baglantilar.get(id).is_some_and(|b| b.conn.stable_id() == conn.stable_id()) {
+            self.baglantilar.remove(id)
+        } else {
+            None
+        }
+    }
+}
+
+/// Halef: listede (katılma sırasıyla) host olabilir işaretli, hariç tutulmayan ilk kişi.
+fn halef_sec(uyeler: &[UyeOzet], haric: &[EndpointId]) -> Option<EndpointId> {
+    uyeler
+        .iter()
+        .filter(|u| !u.host && u.host_olabilir && !haric.contains(&u.id))
+        .map(|u| u.id)
+        .next()
 }
 
 impl Ic {
     fn gorev(&self, f: impl std::future::Future<Output = ()> + Send + 'static) {
-        self.gorevler.lock().expect("kilit").push(tokio::spawn(f));
+        let mut g = self.gorevler.lock().expect("kilit");
+        g.retain(|h| !h.is_finished());
+        g.push(tokio::spawn(f));
+    }
+
+    fn host_gorevi(&self, f: impl std::future::Future<Output = ()> + Send + 'static) {
+        self.host_gorevleri.lock().expect("kilit").push(tokio::spawn(f));
+    }
+
+    fn host_gorevlerini_durdur(&self) {
+        for g in std::mem::take(&mut *self.host_gorevleri.lock().expect("kilit")) {
+            g.abort();
+        }
     }
 
     fn ben_host(&self) -> bool {
-        self.host_id == self.dugum.id()
+        self.durum.lock().expect("kilit").host_id == Some(self.dugum.id())
     }
 
     fn olay(&self, o: OdaOlayi) {
         let _ = self.olay.send(o);
     }
 
+    fn ad_bul(&self, id: &EndpointId) -> String {
+        let d = self.durum.lock().expect("kilit");
+        d.uyeler
+            .iter()
+            .find(|u| u.id == *id)
+            .map(|u| u.ad.clone())
+            .or_else(|| d.baglantilar.get(id).map(|b| b.ad.clone()))
+            .unwrap_or_else(|| id.fmt_short().to_string())
+    }
+
     /// Sesimin gideceği bağlantıları dağıtım moduna göre ayarla.
     fn hedefleri_guncelle(&self) {
+        let ben = Some(self.dugum.id());
         let d = self.durum.lock().expect("kilit");
-        let hedefler: Vec<Connection> = if self.ben_host() || d.dagitim == Dagitim::Dogrudan {
+        let hedefler: Vec<Connection> = if d.host_id == ben || d.dagitim == Dagitim::Dogrudan {
             d.baglantilar.values().map(|b| b.conn.clone()).collect()
         } else {
-            d.baglantilar.get(&self.host_id).map(|b| b.conn.clone()).into_iter().collect()
+            d.host_id
+                .and_then(|h| d.baglantilar.get(&h))
+                .map(|b| b.conn.clone())
+                .into_iter()
+                .collect()
         };
         drop(d);
         self.motor.hedefleri_ayarla(hedefler);
@@ -287,41 +408,140 @@ impl Ic {
 
     /// Host: güncel üye listesini herkese yolla.
     fn durum_yayinla(&self) {
-        let mut d = self.durum.lock().expect("kilit");
         let ben = self.dugum.id();
-        let mut uyeler: Vec<UyeOzet> = d
-            .uyeler
-            .iter()
-            .filter(|u| u.id == ben)
-            .cloned()
-            .collect();
-        uyeler.extend(
-            d.baglantilar
-                .iter()
-                .map(|(id, b)| UyeOzet { id: *id, ad: b.ad.clone(), host: false }),
-        );
-        d.dagitim = if uyeler.len() <= DOGRUDAN_SINIR {
-            Dagitim::Dogrudan
-        } else {
-            Dagitim::HostUzerinden
-        };
+        let mut d = self.durum.lock().expect("kilit");
+        let mut uyeler = vec![UyeOzet {
+            id: ben,
+            ad: self.takma_ad.clone(),
+            host: true,
+            host_olabilir: d.ben_host_olabilir,
+        }];
+        let sira = d.sira.clone();
+        for id in sira {
+            if let Some(b) = d.baglantilar.get(&id).filter(|b| b.kontrol.is_some()) {
+                uyeler.push(UyeOzet { id, ad: b.ad.clone(), host: false, host_olabilir: b.host_olabilir });
+            }
+        }
+        d.dagitim = if uyeler.len() <= DOGRUDAN_SINIR { Dagitim::Dogrudan } else { Dagitim::HostUzerinden };
         let mesaj = Kontrol::Durum { uyeler: uyeler.clone(), dagitim: d.dagitim };
         d.uyeler = uyeler;
-        for b in d.baglantilar.values() {
-            if let Some(k) = &b.kontrol {
-                let _ = k.send(mesaj.clone());
-            }
+        for k in d.uye_kontrolleri() {
+            let _ = k.send(mesaj.clone());
         }
     }
 }
 
-async fn host_kaydi_yenile(bulusma: Bulusma, id: EndpointId) {
+/// Odada host'u bul: DHT'de canlı host varsa bağlan, yoksa (izin varsa) host ol, yoksa bekle.
+/// `haric`: bağlanılmayacak (ölü olduğu bilinen) host'lar.
+async fn genel_arama(ic: Arc<Ic>, mut haric: Vec<EndpointId>) -> Result<()> {
+    let mut uyari_verildi = false;
+    loop {
+        if ic.ayriliyor.load(Ordering::SeqCst) {
+            bail!("odadan ayrılınıyor");
+        }
+        let kayit = ic.bulusma.host_oku().await.unwrap_or_else(|e| {
+            tracing::warn!("DHT okunamadı: {e:#}");
+            None
+        });
+        if let Some(k) = kayit.filter(|k| k.taze_mi() && k.host != ic.dugum.id() && !haric.contains(&k.host)) {
+            match hosta_baglan(&ic, k.host).await {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    tracing::warn!("kayıttaki host'a bağlanılamadı: {e:#}");
+                    haric.push(k.host);
+                }
+            }
+        }
+        if ic.durum.lock().expect("kilit").ben_host_olabilir {
+            return host_ol(&ic).await;
+        }
+        if !uyari_verildi {
+            ic.olay(OdaOlayi::HostAraniyor);
+            uyari_verildi = true;
+        }
+        tokio::time::sleep(HOST_ARAMA_ARALIGI).await;
+    }
+}
+
+/// Host'a bağlanıp üye ol.
+async fn hosta_baglan(ic: &Arc<Ic>, host: EndpointId) -> Result<()> {
+    let e = ic.dugum.baglan(host).await?;
+    let (conn, ad, mut gonder, al) = e.parcala();
+    let olabilir = ic.durum.lock().expect("kilit").ben_host_olabilir;
+    ag::kontrol_yaz(&mut gonder, &Kontrol::Merhaba { host_olabilir: olabilir }).await?;
+    host_baglantisi(ic.clone(), conn, ad, gonder, al);
+    Ok(())
+}
+
+/// Host ol: kaydı DHT'ye yaz, host görevlerini başlat.
+async fn host_ol(ic: &Arc<Ic>) -> Result<()> {
+    let ben = ic.dugum.id();
+    {
+        let mut d = ic.durum.lock().expect("kilit");
+        d.host_id = Some(ben);
+        d.nesil += 1;
+        d.host_kontrol = None;
+        d.host_rtt = None;
+        d.sira.clear();
+    }
+    ic.durum_yayinla();
+    ic.hedefleri_guncelle();
+    ic.olay(OdaOlayi::HostDegisti { ad: ic.takma_ad.clone(), ben: true });
+
+    if let Err(e) = ic.bulusma.host_yaz(ben).await {
+        // Yazamasak da host'uz; doğrudan bağlanan üyeler (devirde) bizi zaten biliyor.
+        tracing::warn!("host kaydı DHT'ye yazılamadı: {e:#}");
+    }
+    ic.host_gorevlerini_durdur();
+    ic.host_gorevi(host_kaydi_yenile(ic.clone()));
+    ic.host_gorevi(cakisma_denetimi(ic.clone()));
+    Ok(())
+}
+
+async fn host_kaydi_yenile(ic: Arc<Ic>) {
     let mut aralik = tokio::time::interval(YENILEME_ARALIGI);
     aralik.tick().await;
     loop {
         aralik.tick().await;
-        if let Err(e) = bulusma.host_yaz(id).await {
+        if let Err(e) = ic.bulusma.host_yaz(ic.dugum.id()).await {
             tracing::warn!("host kaydı yenilenemedi: {e:#}");
+        }
+    }
+}
+
+/// Aynı anda iki host olduysak: DHT'de başka canlı bir host görürsem ve kimliği benimkinden
+/// küçükse ona teslim olurum (üyelerimi de yönlendiririm). Büyükse kaydı geri yazarım.
+async fn cakisma_denetimi(ic: Arc<Ic>) {
+    let basla = Instant::now();
+    loop {
+        let bekle = if basla.elapsed() < Duration::from_secs(60) { 4 } else { 30 };
+        tokio::time::sleep(Duration::from_secs(bekle)).await;
+        let ben = ic.dugum.id();
+        let Ok(Some(k)) = ic.bulusma.host_oku().await else { continue };
+        if k.host == ben || !k.taze_mi() {
+            continue;
+        }
+        if k.host.as_bytes() > ben.as_bytes() {
+            // Kazanan benim: kaydı geri al.
+            let _ = ic.bulusma.host_yaz(ben).await;
+            continue;
+        }
+        // Kaybeden benim, ama önce diğer host gerçekten yaşıyor mu bakalım.
+        let eski_uyeler: Vec<mpsc::UnboundedSender<Kontrol>> =
+            ic.durum.lock().expect("kilit").uye_kontrolleri();
+        match hosta_baglan(&ic, k.host).await {
+            Ok(()) => {
+                ic.olay(OdaOlayi::Bilgi("aynı anda iki host vardı; diğer host'a geçildi".into()));
+                for u in eski_uyeler {
+                    let _ = u.send(Kontrol::HostDegisti(Some(k.host)));
+                }
+                // Bu görev host görevidir; host_baglantisi host görevlerini durdurur (bu görev dahil).
+                return;
+            }
+            Err(e) => {
+                tracing::warn!("DHT'deki diğer host'a bağlanılamadı ({e:#}); host kalıyorum");
+                let _ = ic.bulusma.host_yaz(ben).await;
+            }
         }
     }
 }
@@ -330,59 +550,94 @@ async fn kabul_dongusu(ic: Arc<Ic>) {
     while let Some(gelen) = ic.dugum.sonraki_gelen().await {
         let ic = ic.clone();
         tokio::spawn(async move {
-            match ic.dugum.gelen_dogrula(gelen).await {
-                Ok(e) if ic.ben_host() => yeni_uye(ic, e),
-                Ok(e) => dogrudan_es(ic, e),
-                Err(e) => ic.olay(OdaOlayi::Bilgi(format!("reddedilen bağlantı: {e:#}"))),
+            let e = match ic.dugum.gelen_dogrula(gelen).await {
+                Ok(e) => e,
+                Err(e) => {
+                    ic.olay(OdaOlayi::Bilgi(format!("reddedilen bağlantı: {e:#}")));
+                    return;
+                }
+            };
+            let (conn, ad, gonder, mut al) = e.parcala();
+            let ilk = tokio::time::timeout(ILK_MESAJ_SURESI, ag::kontrol_oku::<Kontrol>(&mut al)).await;
+            match ilk {
+                Ok(Ok(Some(Kontrol::Merhaba { host_olabilir }))) => {
+                    // Beni host sanıyor. Devir anındaysam host olmamı biraz bekle.
+                    let basla = Instant::now();
+                    while !ic.ben_host() && basla.elapsed() < HALEF_BEKLEME {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    if ic.ben_host() {
+                        yeni_uye(ic, conn, ad, gonder, al, host_olabilir);
+                    } else {
+                        conn.close(3u32.into(), b"host degilim");
+                    }
+                }
+                Ok(Ok(Some(Kontrol::Es))) => dogrudan_es(ic, conn, ad, gonder, al),
+                _ => conn.close(ag::kod::PROTOKOL_HATASI.into(), b"ilk mesaj bekleniyordu"),
             }
         });
     }
 }
 
 /// Host: yeni bir üye katıldı.
-fn yeni_uye(ic: Arc<Ic>, e: Eslesme) {
-    let (conn, ad, gonder, al) = e.parcala();
+fn yeni_uye(ic: Arc<Ic>, conn: Connection, ad: String, gonder: SendStream, al: RecvStream, host_olabilir: bool) {
     let id = conn.remote_id();
     let (ktx, krx) = mpsc::unbounded_channel();
-    ic.durum.lock().expect("kilit").baglantilar.insert(
-        id,
-        Baglanti { conn: conn.clone(), ad: ad.clone(), kontrol: Some(ktx.clone()) },
-    );
-    ic.olay(OdaOlayi::Katildi(ad.clone()));
+    {
+        let mut d = ic.durum.lock().expect("kilit");
+        d.baglanti_ekle(id, Baglanti { conn: conn.clone(), ad: ad.clone(), kontrol: Some(ktx.clone()), host_olabilir });
+        if !d.sira.contains(&id) {
+            d.sira.push(id);
+        }
+    }
+    ic.olay(OdaOlayi::Katildi(ad));
     ic.durum_yayinla();
     ic.hedefleri_guncelle();
 
     ic.gorev(kontrol_yazici(gonder, krx));
-    ic.gorev(host_kontrol_okuyucu(al, ktx));
+    ic.gorev(host_kontrol_okuyucu(ic.clone(), id, al, ktx));
     let ic2 = ic.clone();
     ic.gorev(async move {
         datagram_okuyucu(ic2.clone(), conn.clone(), id).await;
-        // Bağlantı kapandı.
-        let ad = ic2.durum.lock().expect("kilit").baglantilar.remove(&id).map(|b| b.ad);
-        ic2.motor.kaynak_sil(&kisa_id(&id));
-        if let Some(ad) = ad {
-            ic2.olay(OdaOlayi::Ayrildi(ad));
+        let silinen = {
+            let mut d = ic2.durum.lock().expect("kilit");
+            let s = d.baglanti_sil(&id, &conn);
+            if s.is_some() {
+                d.sira.retain(|x| *x != id);
+            }
+            s
+        };
+        if let Some(b) = silinen {
+            ic2.motor.kaynak_sil(&kisa_id(&id));
+            ic2.olay(OdaOlayi::Ayrildi(b.ad));
+            if ic2.ben_host() {
+                ic2.durum_yayinla();
+            }
+            ic2.hedefleri_guncelle();
         }
-        ic2.durum_yayinla();
-        ic2.hedefleri_guncelle();
     });
 }
 
 /// Üye: host'a bağlandık.
-fn host_baglantisi(ic: Arc<Ic>, e: Eslesme) {
-    let (conn, ad, gonder, al) = e.parcala();
+fn host_baglantisi(ic: Arc<Ic>, conn: Connection, ad: String, gonder: SendStream, al: RecvStream) {
     let id = conn.remote_id();
     let (ktx, krx) = mpsc::unbounded_channel();
-    ic.durum
-        .lock()
-        .expect("kilit")
-        .baglantilar
-        .insert(id, Baglanti { conn: conn.clone(), ad: ad.clone(), kontrol: None });
+    let nesil = {
+        let mut d = ic.durum.lock().expect("kilit");
+        d.host_id = Some(id);
+        d.nesil += 1;
+        d.host_kontrol = Some(ktx.clone());
+        d.host_rtt = None;
+        d.sira.clear();
+        d.baglanti_ekle(id, Baglanti { conn: conn.clone(), ad: ad.clone(), kontrol: None, host_olabilir: true });
+        d.nesil
+    };
+    // Host değilim artık (çakışmada teslim olduysam host görevlerim dursun).
+    ic.host_gorevlerini_durdur();
     ic.hedefleri_guncelle();
-    ic.olay(OdaOlayi::Bilgi(format!("host'a bağlandı: {ad}")));
+    ic.olay(OdaOlayi::HostDegisti { ad, ben: false });
 
     ic.gorev(kontrol_yazici(gonder, krx));
-    // Periyodik ping (host gecikmesini göstermek için).
     {
         let ktx = ktx.clone();
         ic.gorev(async move {
@@ -396,26 +651,75 @@ fn host_baglantisi(ic: Arc<Ic>, e: Eslesme) {
             }
         });
     }
-    ic.gorev(uye_kontrol_okuyucu(ic.clone(), al, Instant::now()));
+    ic.gorev(uye_kontrol_okuyucu(ic.clone(), al, nesil, id));
     let ic2 = ic.clone();
     ic.gorev(async move {
         datagram_okuyucu(ic2.clone(), conn.clone(), id).await;
-        ic2.durum.lock().expect("kilit").baglantilar.remove(&id);
+        ic2.durum.lock().expect("kilit").baglanti_sil(&id, &conn);
         ic2.hedefleri_guncelle();
-        ic2.olay(OdaOlayi::HostAyrildi);
+        host_kayboldu(ic2, nesil, id, None);
+    });
+}
+
+/// Host gitti (bağlantı koptu ya da host devri bildirdi). Aynı nesilde sadece bir kez çalışır.
+fn host_kayboldu(ic: Arc<Ic>, nesil: u64, eski: EndpointId, bildirilen: Option<Option<EndpointId>>) {
+    if ic.ayriliyor.load(Ordering::SeqCst) {
+        return;
+    }
+    let eski_ad = ic.ad_bul(&eski);
+    let halef = {
+        let mut d = ic.durum.lock().expect("kilit");
+        if d.nesil != nesil {
+            return; // zaten yeni bir duruma geçildi
+        }
+        d.nesil += 1;
+        d.host_id = None;
+        d.host_kontrol = None;
+        d.host_rtt = None;
+        // Eski host listeden çıksın.
+        d.uyeler.retain(|u| u.id != eski);
+        match bildirilen {
+            Some(h) => h,
+            None => halef_sec(&d.uyeler, &[eski]),
+        }
+    };
+    ic.olay(OdaOlayi::Bilgi(format!("Host {eski_ad} ayrıldı, yeni host belirleniyor")));
+    ic.motor.kaynak_sil(&kisa_id(&eski));
+
+    let ic2 = ic.clone();
+    ic.gorev(async move {
+        let ben = ic2.dugum.id();
+        if halef == Some(ben) {
+            let _ = host_ol(&ic2).await;
+            return;
+        }
+        if let Some(h) = halef {
+            // Halef host olmayı üstlenirken birkaç kez dene.
+            for _ in 0..4 {
+                if hosta_baglan(&ic2, h).await.is_ok() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+            }
+        }
+        let mut haric = vec![eski];
+        haric.extend(halef);
+        if let Err(e) = genel_arama(ic2.clone(), haric).await {
+            tracing::warn!("yeni host bulunamadı: {e:#}");
+        }
     });
 }
 
 /// Üye: başka bir üyeyle doğrudan bağlantı kuruldu (biz aradık ya da o aradı).
-fn dogrudan_es(ic: Arc<Ic>, e: Eslesme) {
-    let (conn, ad, gonder, al) = e.parcala();
+fn dogrudan_es(ic: Arc<Ic>, conn: Connection, ad: String, gonder: SendStream, al: RecvStream) {
     let id = conn.remote_id();
     {
         let mut d = ic.durum.lock().expect("kilit");
         if d.baglantilar.contains_key(&id) {
-            return; // zaten bağlıyız
+            conn.close(0u32.into(), b"zaten bagli");
+            return;
         }
-        d.baglantilar.insert(id, Baglanti { conn: conn.clone(), ad, kontrol: None });
+        d.baglanti_ekle(id, Baglanti { conn: conn.clone(), ad, kontrol: None, host_olabilir: false });
     }
     ic.hedefleri_guncelle();
     let ic2 = ic.clone();
@@ -423,7 +727,7 @@ fn dogrudan_es(ic: Arc<Ic>, e: Eslesme) {
         // Kontrol akışını açık tut (kapatılırsa karşı taraf bağlantıyı bitmiş sanmasın).
         let _tut = (gonder, al);
         datagram_okuyucu(ic2.clone(), conn.clone(), id).await;
-        ic2.durum.lock().expect("kilit").baglantilar.remove(&id);
+        ic2.durum.lock().expect("kilit").baglanti_sil(&id, &conn);
         ic2.hedefleri_guncelle();
     });
 }
@@ -436,37 +740,56 @@ async fn kontrol_yazici(mut gonder: SendStream, mut rx: mpsc::UnboundedReceiver<
     }
 }
 
-async fn host_kontrol_okuyucu(mut al: RecvStream, ktx: mpsc::UnboundedSender<Kontrol>) {
+async fn host_kontrol_okuyucu(ic: Arc<Ic>, uye: EndpointId, mut al: RecvStream, ktx: mpsc::UnboundedSender<Kontrol>) {
     while let Ok(Some(m)) = ag::kontrol_oku::<Kontrol>(&mut al).await {
-        if let Kontrol::Ping(t) = m {
-            let _ = ktx.send(Kontrol::Pong(t));
+        match m {
+            Kontrol::Ping(t) => {
+                let _ = ktx.send(Kontrol::Pong(t));
+            }
+            Kontrol::HostOlabilir(o) => {
+                if let Some(b) = ic.durum.lock().expect("kilit").baglantilar.get_mut(&uye) {
+                    b.host_olabilir = o;
+                }
+                ic.durum_yayinla();
+            }
+            _ => {}
         }
     }
 }
 
-async fn uye_kontrol_okuyucu(ic: Arc<Ic>, mut al: RecvStream, baslangic: Instant) {
+async fn uye_kontrol_okuyucu(ic: Arc<Ic>, mut al: RecvStream, nesil: u64, host: EndpointId) {
+    let baslangic = Instant::now();
     while let Ok(Some(m)) = ag::kontrol_oku::<Kontrol>(&mut al).await {
+        if ic.durum.lock().expect("kilit").nesil != nesil {
+            return;
+        }
         match m {
             Kontrol::Durum { uyeler, dagitim } => {
-                let eski: Vec<EndpointId> = {
-                    let d = ic.durum.lock().expect("kilit");
-                    d.uyeler.iter().map(|u| u.id).collect()
-                };
-                for u in &uyeler {
-                    if !eski.contains(&u.id) && u.id != ic.dugum.id() && !u.host {
-                        ic.olay(OdaOlayi::Katildi(u.ad.clone()));
-                    }
-                }
-                {
+                let ben = ic.dugum.id();
+                let (katilan, ayrilan) = {
                     let mut d = ic.durum.lock().expect("kilit");
-                    for eski_u in d.uyeler.clone() {
-                        if !uyeler.iter().any(|u| u.id == eski_u.id) {
-                            ic.olay(OdaOlayi::Ayrildi(eski_u.ad.clone()));
-                            ic.motor.kaynak_sil(&kisa_id(&eski_u.id));
-                        }
-                    }
+                    let ilk_liste = d.uyeler.is_empty();
+                    let katilan: Vec<String> = if ilk_liste {
+                        Vec::new()
+                    } else {
+                        uyeler
+                            .iter()
+                            .filter(|u| u.id != ben && !d.uyeler.iter().any(|e| e.id == u.id))
+                            .map(|u| u.ad.clone())
+                            .collect()
+                    };
+                    let ayrilan: Vec<UyeOzet> =
+                        d.uyeler.iter().filter(|e| !uyeler.iter().any(|u| u.id == e.id)).cloned().collect();
                     d.uyeler = uyeler.clone();
                     d.dagitim = dagitim;
+                    (katilan, ayrilan)
+                };
+                for a in katilan {
+                    ic.olay(OdaOlayi::Katildi(a));
+                }
+                for u in ayrilan {
+                    ic.motor.kaynak_sil(&kisa_id(&u.id));
+                    ic.olay(OdaOlayi::Ayrildi(u.ad));
                 }
                 ic.hedefleri_guncelle();
                 // Host üzerinden modda üyeler arası doğrudan bağlantıya gerek yok.
@@ -476,10 +799,13 @@ async fn uye_kontrol_okuyucu(ic: Arc<Ic>, mut al: RecvStream, baslangic: Instant
             }
             Kontrol::Pong(t) => {
                 let simdi = baslangic.elapsed().as_micros() as u64;
-                ic.durum.lock().expect("kilit").host_rtt =
-                    Some(Duration::from_micros(simdi.saturating_sub(t)));
+                ic.durum.lock().expect("kilit").host_rtt = Some(Duration::from_micros(simdi.saturating_sub(t)));
             }
-            Kontrol::Ping(_) => {}
+            Kontrol::HostDegisti(yeni) => {
+                host_kayboldu(ic.clone(), nesil, host, Some(yeni));
+                return;
+            }
+            _ => {}
         }
     }
 }
@@ -498,9 +824,16 @@ fn eslere_baglan(ic: &Arc<Ic>, uyeler: &[UyeOzet]) {
         let ic = ic.clone();
         let hedef = u.id;
         tokio::spawn(async move {
-            match ic.dugum.baglan(hedef).await {
-                Ok(e) => dogrudan_es(ic, e),
-                Err(e) => ic.olay(OdaOlayi::Bilgi(format!("üyeye doğrudan bağlanılamadı: {e:#}"))),
+            let sonuc: Result<()> = async {
+                let e = ic.dugum.baglan(hedef).await?;
+                let (conn, ad, mut gonder, al) = e.parcala();
+                ag::kontrol_yaz(&mut gonder, &Kontrol::Es).await.context("eş mesajı")?;
+                dogrudan_es(ic.clone(), conn, ad, gonder, al);
+                Ok(())
+            }
+            .await;
+            if let Err(e) = sonuc {
+                ic.olay(OdaOlayi::Bilgi(format!("üyeye doğrudan bağlanılamadı: {e:#}")));
             }
         });
     }
@@ -509,24 +842,25 @@ fn eslere_baglan(ic: &Arc<Ic>, uyeler: &[UyeOzet]) {
 /// Bir bağlantıdan gelen ses datagramlarını motora verir; host ise gerekirse diğerlerine iletir.
 async fn datagram_okuyucu(ic: Arc<Ic>, conn: Connection, karsi: EndpointId) {
     let karsi_kisa = kisa_id(&karsi);
-    let karsi_host = karsi == ic.host_id;
     while let Ok(dg) = conn.read_datagram().await {
         if dg.len() < 9 {
             continue;
         }
+        let (karsi_host, ben_host, dagitim) = {
+            let d = ic.durum.lock().expect("kilit");
+            (d.host_id == Some(karsi), d.host_id == Some(ic.dugum.id()), d.dagitim)
+        };
         // Sahtecilik önlemi: host dışındaki biri sadece kendi adına ses gönderebilir.
         if !karsi_host && dg[1..9] != karsi_kisa {
             continue;
         }
         ic.motor.paket_al(&dg);
 
-        if ic.ben_host() {
+        if ben_host && dagitim == Dagitim::HostUzerinden {
             let d = ic.durum.lock().expect("kilit");
-            if d.dagitim == Dagitim::HostUzerinden {
-                for (id, b) in &d.baglantilar {
-                    if *id != karsi {
-                        let _ = b.conn.send_datagram(dg.clone());
-                    }
+            for (id, b) in &d.baglantilar {
+                if *id != karsi && b.kontrol.is_some() {
+                    let _ = b.conn.send_datagram(dg.clone());
                 }
             }
         }
@@ -545,14 +879,38 @@ pub fn ozet(o: &OdaOturumu) -> String {
     );
     for u in o.uyeler() {
         s.push_str(&format!(
-            "  {}{}{} ses %{} {}{}\n",
+            "  {}{}{}{} ses %{} {}{}\n",
             if u.konusuyor { "🔊 " } else { "   " },
             u.ad,
             if u.host { " [host]" } else { "" },
+            if u.host_olabilir { "" } else { " [host olamaz]" },
             u.ses_yuzde,
             if u.ben { "(sen)" } else { "" },
             if u.yol.is_empty() { String::new() } else { format!(" — {}", u.yol) },
         ));
     }
     s
+}
+
+#[cfg(test)]
+mod testler {
+    use super::*;
+
+    fn uye(n: u8, host: bool, olabilir: bool) -> UyeOzet {
+        let id = iroh::SecretKey::from_bytes(&[n; 32]).public();
+        UyeOzet { id, ad: format!("U{n}"), host, host_olabilir: olabilir }
+    }
+
+    #[test]
+    fn halef_katilma_sirasina_gore_ilk_uygun_kisi() {
+        let liste = vec![uye(1, true, true), uye(2, false, false), uye(3, false, true), uye(4, false, true)];
+        assert_eq!(halef_sec(&liste, &[liste[0].id]), Some(liste[2].id));
+        assert_eq!(halef_sec(&liste, &[liste[0].id, liste[2].id]), Some(liste[3].id));
+    }
+
+    #[test]
+    fn kimse_host_olamazsa_halef_yok() {
+        let liste = vec![uye(1, true, true), uye(2, false, false)];
+        assert_eq!(halef_sec(&liste, &[liste[0].id]), None);
+    }
 }

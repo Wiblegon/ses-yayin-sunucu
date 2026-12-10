@@ -8,6 +8,7 @@ export struct Uye {
     ad: string,
     bas-harf: string,
     host: bool,
+    host-olabilir: bool,
     ben: bool,
     konusuyor: bool,
     ses: int,
@@ -260,6 +261,12 @@ component GirisSayfasi inherits Rectangle {
                 enabled: !root.bekliyor;
             }
             if root.hata != "": Text { text: root.hata; color: Renk.kirmizi; font-size: 12px; wrap: word-wrap; }
+            if root.bekliyor && !root.host-olabilir: Text {
+                text: "Odada host yoksa, host olabilen biri gelene kadar beklenir.";
+                color: Renk.soluk;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
             Button {
                 text: root.bekliyor ? "Bağlanılıyor..." : "Katıl";
                 primary: true;
@@ -283,10 +290,12 @@ component OdaSayfasi inherits Rectangle {
     in property <[string]> bildirimler;
     in property <bool> mik-kapali;
     in property <bool> sagir;
+    in-out property <bool> host-olabilirim;
     callback mik-degistir();
     callback sagir-degistir();
     callback ayril();
     callback ses-ayarla(string, int);
+    callback host-olabilir-degistir(bool);
 
     property <string> menu-id;
     property <string> menu-ad;
@@ -373,6 +382,46 @@ component OdaSayfasi inherits Rectangle {
                         for u in root.uyeler: UyeSatiri {
                             uye: u;
                             sag-tik(x, y) => { root.menu-ac(u, self.absolute-position.x - root.absolute-position.x + x, self.absolute-position.y - root.absolute-position.y + y); }
+                        }
+                        // Host olabilenler listesi
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-top: 18px;
+                            height: 40px;
+                            Text {
+                                text: "HOST OLABİLENLER";
+                                color: Renk.soluk;
+                                font-size: 11px;
+                                font-weight: 700;
+                                vertical-alignment: bottom;
+                            }
+                        }
+                        for u in root.uyeler: HorizontalLayout {
+                            padding-left: 12px;
+                            spacing: 6px;
+                            height: u.host-olabilir ? 24px : 0px;
+                            visible: u.host-olabilir;
+                            Text {
+                                text: u.host ? "👑" : "•";
+                                color: Renk.soluk;
+                                vertical-alignment: center;
+                                width: 18px;
+                            }
+                            Text {
+                                text: u.ad + (u.ben ? " (sen)" : "");
+                                color: u.host ? Renk.yazi : Renk.soluk;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                            }
+                        }
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-top: 6px;
+                            CheckBox {
+                                text: "Ben de host olabilirim";
+                                checked <=> root.host-olabilirim;
+                                toggled => { root.host-olabilir-degistir(self.checked); }
+                            }
                         }
                     }
                 }
@@ -493,6 +542,7 @@ export component AnaPencere inherits Window {
     callback sagir-degistir();
     callback ayril();
     callback ses-ayarla(string, int);
+    callback host-olabilir-degistir(bool);
 
     if root.sayfa < 2: GirisSayfasi {
         sunucu-adi <=> root.sunucu-adi;
@@ -514,6 +564,8 @@ export component AnaPencere inherits Window {
         bildirimler: root.bildirimler;
         mik-kapali: root.mik-kapali;
         sagir: root.sagir;
+        host-olabilirim <=> root.host-olabilir;
+        host-olabilir-degistir(o) => { root.host-olabilir-degistir(o); }
         mik-degistir => { root.mik-degistir(); }
         sagir-degistir => { root.sagir-degistir(); }
         ayril => { root.ayril(); }

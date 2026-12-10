@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use iroh::{
     Endpoint, EndpointId,
-    endpoint::{Connection, Incoming, RecvStream, SendStream, presets},
+    endpoint::{Connection, Incoming, QuicTransportConfig, RecvStream, SendStream, presets},
 };
 
 use crate::oda::{OdaAnahtari, Rol};
@@ -18,6 +18,10 @@ use crate::oda::{OdaAnahtari, Rol};
 pub const ALPN: &[u8] = b"ses-yayin/0";
 const KANIT_ETIKETI: &[u8] = b"ses-yayin oda dogrulama v1";
 const EL_SIKISMA_SURESI: Duration = Duration::from_secs(15);
+/// Bu süre hiç paket gelmezse bağlantı kopmuş sayılır.
+const BOSTA_ZAMAN_ASIMI: Duration = Duration::from_secs(5);
+/// Konuşma olmasa da bu aralıkla küçük canlılık paketi gönderilir.
+const CANLILIK_ARALIGI: Duration = Duration::from_secs(1);
 const MAKS_AD: usize = 64;
 
 /// Kapatma kodları.
@@ -48,7 +52,14 @@ impl Dugum {
         if takma_ad.is_empty() || takma_ad.len() > MAKS_AD {
             bail!("takma ad 1-{MAKS_AD} bayt olmalı");
         }
+        // Çöken/kopan karşı taraf ~5 sn içinde fark edilsin (varsayılan 30 sn): host devri için şart.
+        let tasima = QuicTransportConfig::builder()
+            .max_idle_timeout(Some(BOSTA_ZAMAN_ASIMI.try_into().context("zaman aşımı")?))
+            .keep_alive_interval(CANLILIK_ARALIGI)
+            .default_path_keep_alive_interval(CANLILIK_ARALIGI)
+            .build();
         let endpoint = Endpoint::builder(presets::N0)
+            .transport_config(tasima)
             .alpns(vec![ALPN.to_vec()])
             .bind()
             .await

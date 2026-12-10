@@ -30,7 +30,9 @@ düşük gecikmeli bir masaüstü uygulaması. Önce Windows, sonra Linux.
 2. Kayıtta canlı bir host varsa → ona bağlanır.
 3. Yoksa ve kendisi "host olabilenler" listesindeyse (varsayılan: evet) → **host olur**, kaydı kendi NodeId'si ile yazar.
 4. Listede değilse → "host bekleniyor" der, host olabilen biri gelince bağlanır.
-5. Host çıkarsa: listede olan ve odada en uzun süredir duran kişi yeni host olur, diğerleri otomatik geçer (ses ~1 sn kesilir).
+5. Host çıkarsa: listede olan ve odada en uzun süredir duran kişi yeni host olur, diğerleri otomatik geçer.
+   Düzgün çıkışta ~0,4 sn, çökmede ~6 sn (5 sn kopukluk algılama). Aynı anda iki host olursa
+   kimliği büyük olan küçüğe teslim olur.
 6. Ayarlarda "Host olabilirim" anahtarı ile kişi kendini listeden çıkarır.
 
 **Karar (karma model):**

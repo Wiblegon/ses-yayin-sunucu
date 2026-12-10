@@ -70,10 +70,21 @@ cargo run --release -p test-cli -- oz-test
 
 Çalıştırma: `cargo run --release -p uygulama` (exe: `target\release\ses-yayin.exe`)
 
+## Faz 4 durumu: TAMAM (2026-12-10)
+- QUIC boşta zaman aşımı 5 sn, canlılık paketi 1 sn → kopan taraf ~5 sn'de fark edilir.
+- Her bağlantının ilk kontrol mesajı: `Merhaba{host_olabilir}` (host arıyorum) ya da `Es` (üyeler arası).
+- Host olabilenler: herkes varsayılan olarak listede, odadayken kapatıp açabilir (`HostOlabilir` mesajı).
+- Halef: katılma sırasına göre host olabilir işaretli ilk üye. Düzgün çıkışta host `HostDegisti(halef)` yollar.
+- Çakışma: host DHT'de başka canlı host görürse, kimliği büyük olan küçüğe teslim olur ve üyelerini yönlendirir.
+- `devir-test` sonuçları: düzgün çıkış devri 364 ms, çökme devri ~6 sn (5 sn algılama dahil),
+  iki host çakışması 7 sn'de çözüldü, host olamayan üye bekledi ve yeni host'a 3,8 sn'de bağlandı.
+- Arayüz: "HOST OLABİLENLER" bölümü (👑 şu anki host) ve "Ben de host olabilirim" kutusu; iki pencereyle
+  host süreci öldürülünce misafirin host olduğu ekran görüntüsüyle doğrulandı.
+- Not: host olamayan biri boş odaya girerse giriş ekranında "Bağlanılıyor..." durumunda bekler.
+
 ## Sıradaki adım
-1. Kullanıcı: uygulamayı açıp sağ tık menüsünü ve mikrofonu dene; iki bilgisayar arasında dene.
-2. Faz 4: host devri (host çıkınca listedeki biri devralır) + aynı anda iki host yarışı.
-3. Faz 5: ekran paylaşımı.
+1. Kullanıcı: uygulamayı fareyle dene (sağ tık menüsü, mik/sağır, host kutusu); iki bilgisayar arasında dene.
+2. Faz 5: ekran paylaşımı (WGC yakalama + NVENC, tam ekran/uygulama, 480p-4K, 15-180 fps).
 
 ## Bilinen eksikler / sonra
 - Aynı anda iki kişi host olursa yarış durumu (Faz 4'te çözülecek).

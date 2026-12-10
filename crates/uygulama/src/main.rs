@@ -75,7 +75,11 @@ fn main() -> anyhow::Result<()> {
                                 let metin = match olaylar.recv().await {
                                     Ok(OdaOlayi::Katildi(ad)) => format!("→ {ad} odaya katıldı"),
                                     Ok(OdaOlayi::Ayrildi(ad)) => format!("← {ad} odadan ayrıldı"),
-                                    Ok(OdaOlayi::HostAyrildi) => "⚠ Host ayrıldı (otomatik devir yakında)".into(),
+                                    Ok(OdaOlayi::HostDegisti { ben: true, .. }) => "👑 Artık host sensin".into(),
+                                    Ok(OdaOlayi::HostDegisti { ad, ben: false }) => format!("👑 Host: {ad}"),
+                                    Ok(OdaOlayi::HostAraniyor) => {
+                                        "⏳ Odada host yok; host olabilen biri bekleniyor".into()
+                                    }
                                     Ok(OdaOlayi::Bilgi(m)) => m,
                                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                                     Err(_) => break,
@@ -128,6 +132,16 @@ fn main() -> anyhow::Result<()> {
                 o.mikrofon_kapat(sagir || ui.get_mik_kapali());
             }
             ui.set_sagir(sagir);
+        });
+    }
+
+    // Host olabilenler listesine kendini ekle/çıkar (odadayken)
+    {
+        let oturum = oturum.clone();
+        ui.on_host_olabilir_degistir(move |olabilir| {
+            if let Some(o) = oturum.lock().expect("kilit").as_ref() {
+                o.host_olabilir_ayarla(olabilir);
+            }
         });
     }
 
@@ -184,6 +198,7 @@ fn main() -> anyhow::Result<()> {
                     bas_harf: bas_harf(&u.ad).into(),
                     ad: u.ad.into(),
                     host: u.host,
+                    host_olabilir: u.host_olabilir,
                     ben: u.ben,
                     konusuyor: u.konusuyor,
                     ses: u.ses_yuzde as i32,
