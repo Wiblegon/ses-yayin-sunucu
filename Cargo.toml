@@ -1,11 +1,11 @@
-﻿[workspace]
+[workspace]
 resolver = "3"
 members = ["crates/cekirdek", "crates/goruntu", "crates/test-cli", "crates/uygulama"]
 
 [workspace.package]
 edition = "2024"
 version = "0.1.0"
-license = "UNLICENSED"
+license = "MIT"
 
 [profile.release]
 lto = "thin"
