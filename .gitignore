@@ -1,0 +1,7 @@
+/target/
+**/target/
+/indirilenler/
+*.pdb
+.env
+.vscode/
+.idea/
