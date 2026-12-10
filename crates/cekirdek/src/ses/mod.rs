@@ -7,10 +7,12 @@
 //! arada kuyruk/iş parçacığı yok, bu yüzden ek gecikme yok.
 
 pub mod aygit;
+pub mod islem;
 pub mod jitter;
 pub mod kodek;
 pub mod motor;
 
+pub use islem::{GurultuSeviyesi, IslemAyari};
 pub use motor::{KisaId, SesMotoru, kisa_id};
 
 /// Örnekleme hızı (Hz).

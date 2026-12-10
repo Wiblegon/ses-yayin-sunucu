@@ -41,6 +41,18 @@ enum Komut {
         #[arg(long)]
         klasor: Option<std::path::PathBuf>,
     },
+    /// Yankı giderme / gürültü bastırma ölçümü (48 kHz 16 bit mono WAV konuşma kayıtlarıyla).
+    SesIslemTest {
+        /// Hoparlörden duyulan (uzaktaki) kişinin konuşması
+        #[arg(long)]
+        uzak: std::path::PathBuf,
+        /// Benim konuşmam
+        #[arg(long)]
+        yakin: std::path::PathBuf,
+        /// Çıktı WAV'larının klasörü
+        #[arg(long)]
+        cikis: std::path::PathBuf,
+    },
     /// Faz 6 testi: dosya aktarımı (hız, doğrulama, red, iptal + kaldığı yerden devam).
     DosyaTest {
         /// Test dosyası boyutu (MB)
@@ -126,6 +138,7 @@ async fn main() -> Result<()> {
             .await
         }
         Komut::DosyaTest { mb } => dosya_test::calistir(mb).await,
+        Komut::SesIslemTest { uzak, yakin, cikis } => ses_islem_test::calistir(&uzak, &yakin, &cikis),
         Komut::Cihazlar => cihazlar().await,
         Komut::SesOzTest { kisi } => ses_oz_test(kisi).await,
         Komut::OzTest => oz_test().await,
@@ -155,6 +168,7 @@ async fn main() -> Result<()> {
 
 mod devir;
 mod dosya_test;
+mod ses_islem_test;
 mod goruntu_test;
 mod yayin_test;
 
@@ -162,6 +176,8 @@ async fn katil(ayar: KatilmaAyari) -> Result<()> {
     println!("Odaya katılınıyor (anahtar türetme + DHT birkaç saniye sürer)...");
     let t = Instant::now();
     let oda = OdaOturumu::katil(ayar).await?;
+    // Gerçek mikrofonda yankı giderme + gürültü bastırma açık.
+    oda.motor().islem_ayarla(cekirdek::ses::IslemAyari::default());
     println!(
         "{} ({} ms). Mikrofon: {} | Hoparlör: {}",
         if oda.host_mu() { "HOST oldun" } else { "Odaya katıldın" },

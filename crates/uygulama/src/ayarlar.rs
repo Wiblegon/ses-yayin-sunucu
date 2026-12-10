@@ -28,6 +28,8 @@ pub struct Ayarlar {
     pub kaynak_modu: i32,
     /// Kişi kimliği → ses yüzdesi (%0-500). %100 olanlar saklanmaz.
     pub kisi_sesleri: HashMap<String, u16>,
+    /// Yankı giderme / gürültü bastırma / otomatik kazanç.
+    pub ses_islem: cekirdek::ses::IslemAyari,
 }
 
 impl Default for Ayarlar {
@@ -44,6 +46,7 @@ impl Default for Ayarlar {
             fps: "60".into(),
             kaynak_modu: 0,
             kisi_sesleri: HashMap::new(),
+            ses_islem: cekirdek::ses::IslemAyari::default(),
         }
     }
 }
@@ -83,10 +86,24 @@ impl Depo {
             .unwrap_or_else(|| std::env::temp_dir().join("ses-yayin"));
         let _ = std::fs::create_dir_all(&klasor);
         let kilit = kilit_al(&klasor.join("kilit"));
-        let ayarlar = std::fs::read(klasor.join("ayarlar.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let yol = klasor.join("ayarlar.json");
+        let ayarlar = match std::fs::read(&yol) {
+            Ok(b) => {
+                // Not Defteri gibi düzenleyiciler UTF-8 BOM ekleyebilir.
+                let b = b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&b);
+                match serde_json::from_slice(b) {
+                    Ok(a) => a,
+                    Err(_) => {
+                        // Okunamayan dosyanın üstüne yazıp ayarları kaybetme: kenara al.
+                        if kilit.is_some() {
+                            let _ = std::fs::rename(&yol, klasor.join("ayarlar.bozuk.json"));
+                        }
+                        Ayarlar::default()
+                    }
+                }
+            }
+            Err(_) => Ayarlar::default(),
+        };
         let kimlik = if kilit.is_some() { kimlik_yukle_ya_da_uret(&klasor) } else { None };
         Self { klasor, _kilit: kilit, ayarlar, kimlik }
     }

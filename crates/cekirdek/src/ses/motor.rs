@@ -10,6 +10,7 @@ use bytes::Bytes;
 use iroh::EndpointId;
 use iroh::endpoint::Connection;
 
+use super::islem::{IslemAyari, SesIslemci};
 use super::jitter::{Cikis, JitterTamponu};
 use super::kodek::{Cozucu, Kodlayici};
 use super::CERCEVE;
@@ -48,6 +49,10 @@ struct Ic {
     sagir: AtomicBool,
     /// Kendi mikrofon seviyem (f32 bitleri), arayüz göstergesi için.
     mikrofon_seviyesi: AtomicU32,
+    /// Yankı giderme / gürültü bastırma. Mikrofon ve hoparlör geri çağrıları paylaşır.
+    islem: Mutex<SesIslemci>,
+    /// Son çerçevenin işlenme süresi (µs), ölçüm için.
+    islem_suresi_us: AtomicU32,
 }
 
 struct Gonderim {
@@ -102,6 +107,9 @@ impl SesMotoru {
                 mikrofon_kapali: AtomicBool::new(false),
                 sagir: AtomicBool::new(false),
                 mikrofon_seviyesi: AtomicU32::new(0),
+                // Varsayılan kapalı: testler ham sesle çalışır; uygulama kullanıcının ayarını verir.
+                islem: Mutex::new(SesIslemci::yeni(IslemAyari::KAPALI)),
+                islem_suresi_us: AtomicU32::new(0),
             }),
         })
     }
@@ -123,6 +131,11 @@ impl SesMotoru {
             g.biriken.drain(..CERCEVE);
             let sira = g.sira;
             g.sira = g.sira.wrapping_add(1);
+
+            // Yankı/gürültü temizliği (mikrofon kapalıyken de: yankı giderici öğrenmeye devam etsin).
+            let t0 = Instant::now();
+            self.ic.islem.lock().expect("kilit").yakin(&mut cerceve);
+            self.ic.islem_suresi_us.store(t0.elapsed().as_micros() as u32, Ordering::Relaxed);
 
             let rms = (cerceve.iter().map(|x| x * x).sum::<f32>() / CERCEVE as f32).sqrt();
             self.ic.mikrofon_seviyesi.store(rms.to_bits(), Ordering::Relaxed);
@@ -191,6 +204,9 @@ impl SesMotoru {
         while yazilan < cikti.len() {
             if k.artik.is_empty() {
                 k.cerceve_uret();
+                // Hoparlörden gerçekten çıkacak ses yankı referansıdır (sağırken sessizlik).
+                let referans = if sagir { [0.0; CERCEVE] } else { k.toplam };
+                self.ic.islem.lock().expect("kilit").uzak(&referans);
             }
             let n = (cikti.len() - yazilan).min(k.artik.len());
             cikti[yazilan..yazilan + n].copy_from_slice(&k.artik[..n]);
@@ -227,6 +243,20 @@ impl SesMotoru {
 
     pub fn sagir_mi(&self) -> bool {
         self.ic.sagir.load(Ordering::Relaxed)
+    }
+
+    /// Yankı giderme / gürültü bastırma ayarı (anında uygulanır).
+    pub fn islem_ayarla(&self, ayar: IslemAyari) {
+        self.ic.islem.lock().expect("kilit").ayarla(ayar);
+    }
+
+    pub fn islem_ayari(&self) -> IslemAyari {
+        self.ic.islem.lock().expect("kilit").ayar()
+    }
+
+    /// Son mikrofon çerçevesinin temizlenme süresi.
+    pub fn islem_suresi(&self) -> Duration {
+        Duration::from_micros(self.ic.islem_suresi_us.load(Ordering::Relaxed) as u64)
     }
 
     pub fn mikrofon_seviyesi(&self) -> f32 {

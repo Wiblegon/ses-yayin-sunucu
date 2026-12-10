@@ -24,6 +24,7 @@ sesli oda + ekran paylaşımı uygulaması. Sunucuya katılım: isim + 32 karakt
   - `oda.rs`: ad+şifre → buluşma anahtarı + doğrulama anahtarı (Argon2id 64 MiB), şifre üretici
   - `bulusma.rs`: DHT'ye "host=<id>" kaydı yaz/oku, 60 sn yenileme, 150 sn sonra eskimiş sayılır
   - `ag.rs`: iroh düğümü, bağlanınca TLS oturumuna bağlı şifre kanıtı (yanlış şifre → kod 1 ile red), ping, yol bilgisi
+  - `ses/islem.rs`: yankı giderme + gürültü bastırma + otomatik seviye (sonora + RNNoise)
   - `ses/`: kodek (Opus RESTRICTED_LOWDELAY, 64 kbps, 10 ms çerçeve), uyarlamalı jitter tamponu,
     motor (kodlama mikrofon geri çağrısında, çözme+karıştırma hoparlör geri çağrısında, sessizlikte gönderim yok,
     kişi başı kazanç %0-500 + yumuşak sınırlayıcı), aygit (cpal/WASAPI, mono'ya indirme, 48 kHz'e yeniden örnekleme)
@@ -51,7 +52,7 @@ doğrudan P2P bağlantı, yerel ping ~0.8 ms, yanlış şifre reddedildi.
 - `cihazlar`: mikrofon (AMD Microphone Array) ve hoparlör (Realtek) açıldı, ama mikrofondan
   ~-120 dBFS (tam sessizlik) geldi → Windows mikrofon gizlilik izni / sessize alma kontrol edilmeli.
 - **Gerçek mikrofonla ve iki ayrı bilgisayar arasında henüz denenmedi.**
-- Yankı giderme ve gürültü bastırma yok → şimdilik kulaklık önerilir.
+- (Yankı giderme ve gürültü bastırma artık var: bkz. Mikrofon temizleme.)
 
 Kullanım (release önerilir):
 ```
@@ -153,11 +154,32 @@ Uygulama test kancaları: `SES_YAYIN_OTOMATIK_YAYIN=1` (odaya girince 1. ekranı
 - Test kancaları: `SES_YAYIN_AYAR_KLASORU=<klasör>`, `SES_YAYIN_OTOMATIK=kayitli`, `SES_YAYIN_TEST_SES=<yüzde>`,
   `SES_YAYIN_DURUM_DOSYASI=<dosya>`.
 
+## Mikrofon temizleme: TAMAM (2026-12-10)
+- `cekirdek/src/ses/islem.rs`: her 10 ms mikrofon çerçevesi temizlenir, hoparlöre giden karışım yankı referansıdır.
+  - sonora 0.3 (WebRTC ses işlemenin saf Rust kopyası): yüksek geçiren süzgeç + AEC3 yankı giderme +
+    gürültü bastırma (Düşük/Orta/Yüksek) + AGC2 otomatik seviye (sadece sayısal, Windows mikrofon seviyesine dokunmaz).
+  - "Güçlü (yapay zekâ)": RNNoise (nnnoiseless 0.5, saf Rust) — klavye tıkırtısı gibi ani gürültüler de.
+  - Varsayılan: yankı giderme açık, Güçlü gürültü bastırma, otomatik seviye açık. Ses motorunda varsayılan kapalı
+    (sentetik bip testleri ham sesle çalışsın); uygulama ve `katil` açar.
+- Arayüz: sol panelde MİKROFON bölümü — seviye çubuğu (temizlenmiş ses), Yankı giderme, Otomatik ses seviyesi,
+  Gürültü bastırma (Kapalı/Düşük/Orta/Yüksek/Güçlü). Anında uygulanır, kalıcı kaydedilir.
+- Ölçüm (`ses-islem-test`, Windows TTS konuşması + sentetik oda yankısı + fan + klavye; 20 sn):
+  | ayar | gürültü↓ | yankı↓ | konuşmam | çift konuşma | süre/10 ms |
+  |---|---|---|---|---|---|
+  | yankı | 1 dB | 18 dB | -0,5 dB | -1,7 dB | 45 µs |
+  | yankı + Orta | 11 dB | 28 dB | -0,6 dB | -1,7 dB | 50 µs |
+  | yankı + Güçlü | 21 dB | 28 dB | -0,6 dB | -1,8 dB | 81 µs |
+  | varsayılan (+otomatik seviye) | 15 dB | 26 dB | 0 dB | -1,8 dB | 101 µs |
+  → konuşma korunuyor (çift konuşmada kesilmiyor), işlemci maliyeti tek çekirdeğin ~%1'i.
+- Ayar dosyası sağlamlaştırıldı: UTF-8 BOM'lu dosya okunur; okunamayan dosya `ayarlar.bozuk.json` olarak kenara alınır.
+- **Gerçek mikrofon + hoparlörle denenmedi** (bu bilgisayarda mikrofon sessizlik veriyor: Windows mikrofon izni).
+- Test: `cargo run --release -p test-cli -- ses-islem-test --uzak uzak.wav --yakin yakin.wav --cikis klasor`
+  (48 kHz 16 bit mono WAV; her ayarın çıktısı dinlemek için WAV olarak yazılır).
+
 ## Sıradaki adım
-1. Kullanıcı: uygulamayı fareyle dene (sağ tık menüsü, mik/sağır, host kutusu, ekran paylaşımı, dosya gönder/kabul,
-   klasör değiştir); iki bilgisayar arasında dene.
-2. Sonraki iş seçenekleri: yankı giderme/gürültü bastırma, mikrofon/hoparlör seçimi, yayına sistem sesi,
-   sanal LAN (oyun), yazılı sohbet, Linux.
+1. Kullanıcı: Windows mikrofon iznini aç; uygulamayı fareyle dene (sağ tık menüsü, mik/sağır, host kutusu,
+   ekran paylaşımı, dosya gönder/kabul, klasör değiştir, mikrofon ayarları); iki bilgisayar arasında dene.
+2. Sonraki iş seçenekleri: mikrofon/hoparlör seçimi, bas-konuş, yayına sistem sesi, sanal LAN (oyun), yazılı sohbet, Linux.
 
 ## Bilinen eksikler / sonra
 - Yayın: sesi (sistem sesi) henüz paylaşılmıyor; izleyici tarafı yazılım çözücü (4K'da ağır olabilir → ileride

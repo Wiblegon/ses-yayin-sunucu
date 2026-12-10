@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use cekirdek::oturum::{Dagitim, KatilmaAyari, OdaOlayi, OdaOturumu, boyut_yaz};
 use cekirdek::dosya::{AktarimDurumu, AktarimGorunum, Yon};
+use cekirdek::ses::{GurultuSeviyesi, IslemAyari};
 use cekirdek::sifre_uret;
 use cekirdek::yayin::{YayinOzeti, YayinVerici};
 use goruntu::yakalama::{self, KaynakSecenegi, Yayin, YayinAyari};
@@ -105,6 +106,11 @@ fn main() -> anyhow::Result<()> {
             ui.set_fps(a.fps.clone().into());
         }
         ui.set_kaynak_modu(a.kaynak_modu.clamp(0, 1));
+        let secenekler: Vec<SharedString> = GurultuSeviyesi::HEPSI.iter().map(|s| s.ad().into()).collect();
+        ui.set_gurultu_secenekleri(ModelRc::from(Rc::new(VecModel::from(secenekler))));
+        ui.set_yanki_giderme(a.ses_islem.yanki_giderme);
+        ui.set_otomatik_kazanc(a.ses_islem.otomatik_kazanc);
+        ui.set_gurultu(a.ses_islem.gurultu.ad().into());
         if !d.yazabilir() {
             tracing::warn!("başka bir pencere açık: bu pencere ayarları kaydetmez, geçici kimlik kullanır");
         }
@@ -127,6 +133,7 @@ fn main() -> anyhow::Result<()> {
             let takma_ad = ui.get_takma_ad().trim().to_string();
             ui.set_ben_harf(bas_harf(&takma_ad).into());
             let sifre = ui.get_sifre().trim().to_string();
+            let islem = islem_ayari_oku(&ui);
             let mut d = depo.borrow_mut();
             d.ayarlar.sunucu_adi = ui.get_sunucu_adi().trim().to_string();
             d.ayarlar.takma_ad = takma_ad.clone();
@@ -151,6 +158,7 @@ fn main() -> anyhow::Result<()> {
             rt.spawn(async move {
                 match OdaOturumu::katil(ayar).await {
                     Ok(o) => {
+                        o.motor().islem_ayarla(islem);
                         let mut olaylar = o.olaylar();
                         let host = o.host_mu();
                         *oturum.lock().expect("kilit") = Some(o);
@@ -251,6 +259,23 @@ fn main() -> anyhow::Result<()> {
             }
             depo.borrow_mut().ayarlar.kisi_sesi_ayarla(&id_metin, yuzde);
             kaydet_bekliyor.set(true);
+        });
+    }
+
+    // Mikrofon temizleme ayarları (anında uygulanır ve kaydedilir)
+    {
+        let zayif = ui.as_weak();
+        let oturum = oturum.clone();
+        let depo = depo.clone();
+        ui.on_ses_islem_degisti(move || {
+            let Some(ui) = zayif.upgrade() else { return };
+            let islem = islem_ayari_oku(&ui);
+            if let Some(o) = oturum.lock().expect("kilit").as_ref() {
+                o.motor().islem_ayarla(islem);
+            }
+            let mut d = depo.borrow_mut();
+            d.ayarlar.ses_islem = islem;
+            d.kaydet();
         });
     }
 
@@ -584,6 +609,15 @@ fn main() -> anyhow::Result<()> {
                 })
                 .collect();
             let durum = durum_metni(o);
+            // Mikrofon seviyesi: -60..0 dBFS → 0..1
+            let seviye = if o.motor().mikrofon_kapali_mi() {
+                0.0
+            } else {
+                ((20.0 * o.motor().mikrofon_seviyesi().max(1e-6).log10() + 60.0) / 60.0).clamp(0.0, 1.0)
+            };
+            if (ui.get_mik_seviye() - seviye).abs() > 0.02 {
+                ui.set_mik_seviye(seviye);
+            }
             let yeni_aktarimlar: Vec<Aktarim> = o.aktarimlar().iter().map(aktarim_satiri).collect();
             drop(kilit);
 
@@ -849,6 +883,14 @@ fn durum_metni(o: &OdaOturumu) -> String {
             .unwrap_or_else(|| "ping ölçülüyor".into())
     };
     format!("{kisi} kişi • {dagitim} • {ping}")
+}
+
+fn islem_ayari_oku(ui: &AnaPencere) -> IslemAyari {
+    IslemAyari {
+        yanki_giderme: ui.get_yanki_giderme(),
+        otomatik_kazanc: ui.get_otomatik_kazanc(),
+        gurultu: GurultuSeviyesi::addan(&ui.get_gurultu()).unwrap_or(GurultuSeviyesi::Guclu),
+    }
 }
 
 fn aktarim_satiri(a: &AktarimGorunum) -> Aktarim {

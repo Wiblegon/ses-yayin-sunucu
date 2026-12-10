@@ -617,6 +617,13 @@ component OdaSayfasi inherits Rectangle {
     in-out property <bool> dosya-alimi;
     in property <string> dosya-klasoru;
     callback klasor-degistir();
+    // Mikrofon temizleme
+    in property <float> mik-seviye;
+    in-out property <bool> yanki-giderme;
+    in-out property <bool> otomatik-kazanc;
+    in-out property <string> gurultu;
+    in property <[string]> gurultu-secenekleri;
+    callback ses-islem-degisti();
     callback dosya-alimi-degistir(bool);
     callback dosya-gonder(string);
     callback aktarim-karar(string, bool);
@@ -790,6 +797,69 @@ component OdaSayfasi inherits Rectangle {
                             KucukDugme {
                                 metin: "Değiştir";
                                 tiklandi => { root.klasor-degistir(); }
+                            }
+                        }
+                        // Ses temizleme ayarları
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-top: 18px;
+                            height: 40px;
+                            Text {
+                                text: "MİKROFON";
+                                color: Renk.soluk;
+                                font-size: 11px;
+                                font-weight: 700;
+                                vertical-alignment: bottom;
+                            }
+                        }
+                        // Mikrofon seviyesi (temizlenmiş ses): konuşunca dolar.
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            padding-top: 6px;
+                            padding-bottom: 4px;
+                            Rectangle {
+                                height: 6px;
+                                border-radius: 3px;
+                                background: Renk.koyu;
+                                Rectangle {
+                                    x: 0;
+                                    width: parent.width * Math.clamp(root.mik-seviye, 0, 1);
+                                    border-radius: 3px;
+                                    background: root.mik-kapali ? Renk.soluk : Renk.yesil;
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            CheckBox {
+                                text: "Yankı giderme";
+                                checked <=> root.yanki-giderme;
+                                toggled => { root.ses-islem-degisti(); }
+                            }
+                        }
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            CheckBox {
+                                text: "Otomatik ses seviyesi";
+                                checked <=> root.otomatik-kazanc;
+                                toggled => { root.ses-islem-degisti(); }
+                            }
+                        }
+                        HorizontalLayout {
+                            padding-left: 16px;
+                            padding-top: 6px;
+                            Text { text: "Gürültü bastırma"; color: Renk.soluk; font-size: 11px; }
+                        }
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            padding-top: 2px;
+                            padding-bottom: 12px;
+                            ComboBox {
+                                model: root.gurultu-secenekleri;
+                                current-value <=> root.gurultu;
+                                selected => { root.ses-islem-degisti(); }
                             }
                         }
                     }
@@ -985,8 +1055,14 @@ export component AnaPencere inherits Window {
     in-out property <bool> dosya-alimi: false;
     in-out property <bool> sifreyi-hatirla: true;
     in-out property <string> dosya-klasoru;
+    in-out property <float> mik-seviye;
+    in-out property <bool> yanki-giderme: true;
+    in-out property <bool> otomatik-kazanc: true;
+    in-out property <string> gurultu;
+    in-out property <[string]> gurultu-secenekleri;
 
     callback katil();
+    callback ses-islem-degisti();
     callback klasor-degistir();
     callback klasor-secildi(string);
     pure callback sifre-uret() -> string;
@@ -1059,6 +1135,12 @@ export component AnaPencere inherits Window {
         dosya-alimi <=> root.dosya-alimi;
         dosya-klasoru: root.dosya-klasoru;
         klasor-degistir => { root.klasor-degistir(); }
+        mik-seviye: root.mik-seviye;
+        yanki-giderme <=> root.yanki-giderme;
+        otomatik-kazanc <=> root.otomatik-kazanc;
+        gurultu <=> root.gurultu;
+        gurultu-secenekleri: root.gurultu-secenekleri;
+        ses-islem-degisti => { root.ses-islem-degisti(); }
         dosya-alimi-degistir(a) => { root.dosya-alimi-degistir(a); }
         dosya-gonder(id) => { root.dosya-gonder(id); }
         aktarim-karar(id, k) => { root.aktarim-karar(id, k); }
