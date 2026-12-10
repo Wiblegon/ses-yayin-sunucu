@@ -1,15 +1,44 @@
 ﻿// Sürüm derlemesinde arka planda konsol penceresi açılmasın.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cekirdek::oturum::{Dagitim, KatilmaAyari, OdaOlayi, OdaOturumu};
 use cekirdek::sifre_uret;
-use slint::{Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use cekirdek::yayin::{YayinOzeti, YayinVerici};
+use goruntu::yakalama::{self, KaynakSecenegi, Yayin, YayinAyari};
+use goruntu::{Cozucu, Cozunurluk};
+use slint::{Image, Model, ModelRc, Rgb8Pixel, SharedPixelBuffer, SharedString, Timer, TimerMode, VecModel};
 
 slint::include_modules!();
+
+/// Benim ekran paylaşımım (sadece paylaşırken var; yokken hiçbir kaynak kullanmaz).
+struct YayinDurumu {
+    goruntu: Yayin,
+    verici: Arc<Mutex<Option<YayinVerici>>>,
+    son_olcum: Instant,
+    son_bayt: u64,
+    son_kare: u64,
+}
+type YayinYuvasi = Arc<Mutex<Option<YayinDurumu>>>;
+
+/// İzlediğim yayın.
+struct Izleme {
+    nesil: u64,
+    kapat: Box<dyn Fn() + Send + Sync>,
+}
+type IzlemeYuvasi = Arc<Mutex<Option<Izleme>>>;
+
+/// Paylaşım panelindeki ekran/pencere listeleri.
+#[derive(Default)]
+struct Kaynaklar {
+    ekranlar: Vec<KaynakSecenegi>,
+    pencereler: Vec<KaynakSecenegi>,
+}
 
 /// Arayüzün ne sıklıkla oda durumunu okuduğu (konuşma göstergesi için yeterince hızlı).
 const YENILEME: Duration = Duration::from_millis(120);
@@ -156,13 +185,140 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
+    // ---- Ekran paylaşımı ----
+    let yayin: YayinYuvasi = Arc::new(Mutex::new(None));
+    let izleme: IzlemeYuvasi = Arc::new(Mutex::new(None));
+    let izleme_nesli = Arc::new(AtomicU64::new(0));
+    let kaynaklar = Rc::new(RefCell::new(Kaynaklar::default()));
+
+    {
+        let zayif = ui.as_weak();
+        let kaynaklar = kaynaklar.clone();
+        ui.on_paylasim_ac(move || {
+            let Some(ui) = zayif.upgrade() else { return };
+            kaynaklari_yenile(&ui, &mut kaynaklar.borrow_mut(), true);
+        });
+    }
+    {
+        let zayif = ui.as_weak();
+        let kaynaklar = kaynaklar.clone();
+        ui.on_pencere_yenile(move || {
+            let Some(ui) = zayif.upgrade() else { return };
+            kaynaklari_yenile(&ui, &mut kaynaklar.borrow_mut(), false);
+        });
+    }
+    {
+        let zayif = ui.as_weak();
+        let kaynaklar = kaynaklar.clone();
+        let oturum = oturum.clone();
+        let yayin = yayin.clone();
+        ui.on_yayin_baslat(move || {
+            let Some(ui) = zayif.upgrade() else { return };
+            let k = kaynaklar.borrow();
+            let secim = if ui.get_kaynak_modu() == 0 {
+                k.ekranlar.get(ui.get_secili_ekran().max(0) as usize)
+            } else {
+                k.pencereler.get(ui.get_secili_pencere().max(0) as usize)
+            };
+            let Some(secim) = secim.cloned() else {
+                bildirim_ekle(&ui, "Paylaşılacak kaynak seçilmedi".into());
+                return;
+            };
+            let ayar = YayinAyari {
+                kaynak: secim.kaynak,
+                cozunurluk: Cozunurluk::addan(&ui.get_cozunurluk()).unwrap_or(Cozunurluk::K2),
+                fps: ui.get_fps().parse().unwrap_or(60),
+            };
+            ui.set_yayin_durumu("Başlatılıyor...".into());
+            let (zayif, oturum, yayin) = (zayif.clone(), oturum.clone(), yayin.clone());
+            // Yakalama/kodlayıcı açılışı birkaç yüz ms sürer: arayüzü bekletme.
+            std::thread::spawn(move || yayin_baslat(ayar, secim.ad, zayif, oturum, yayin));
+        });
+    }
+    {
+        let zayif = ui.as_weak();
+        let yayin = yayin.clone();
+        ui.on_yayin_durdur(move || {
+            yayini_durdur(&yayin);
+            if let Some(ui) = zayif.upgrade() {
+                ui.set_yayinda(false);
+                bildirim_ekle(&ui, "Ekran paylaşımı durduruldu".into());
+            }
+        });
+    }
+    {
+        let zayif = ui.as_weak();
+        let oturum = oturum.clone();
+        let izleme = izleme.clone();
+        let nesil = izleme_nesli.clone();
+        let rt = rt.handle().clone();
+        ui.on_izle(move |id| {
+            let Some(ui) = zayif.upgrade() else { return };
+            let Ok(yayinci) = id.parse::<iroh::EndpointId>() else { return };
+            izlemeyi_birak(&ui, &izleme);
+            let (gelecek, ad) = {
+                let kilit = oturum.lock().expect("kilit");
+                let Some(o) = kilit.as_ref() else { return };
+                let ad = o.uyeler().into_iter().find(|u| u.id == yayinci).map(|u| u.ad).unwrap_or_default();
+                (o.izle(yayinci), ad)
+            };
+            let bu_nesil = nesil.fetch_add(1, Ordering::SeqCst) + 1;
+            ui.set_izlenen_id(id.clone());
+            ui.set_izlenen_ad(ad.into());
+            ui.set_izleme_bilgi("Bağlanılıyor...".into());
+            let (zayif, izleme, nesil) = (zayif.clone(), izleme.clone(), nesil.clone());
+            rt.spawn(async move {
+                match gelecek.await {
+                    Ok(alici) => {
+                        if nesil.load(Ordering::SeqCst) != bu_nesil {
+                            return; // bu arada başka yayına geçildi
+                        }
+                        *izleme.lock().expect("kilit") =
+                            Some(Izleme { nesil: bu_nesil, kapat: Box::new(alici.kapatici()) });
+                        std::thread::Builder::new()
+                            .name("yayin-cozucu".into())
+                            .spawn(move || izleme_dongusu(alici, id, bu_nesil, zayif, izleme))
+                            .ok();
+                    }
+                    Err(e) => {
+                        let m = format!("Yayın açılamadı: {e:#}");
+                        let _ = zayif.upgrade_in_event_loop(move |ui| {
+                            ui.set_izlenen_id("".into());
+                            bildirim_ekle(&ui, m);
+                        });
+                    }
+                }
+            });
+        });
+    }
+    {
+        let zayif = ui.as_weak();
+        let izleme = izleme.clone();
+        let nesil = izleme_nesli.clone();
+        ui.on_izlemeyi_birak(move || {
+            nesil.fetch_add(1, Ordering::SeqCst);
+            if let Some(ui) = zayif.upgrade() {
+                izlemeyi_birak(&ui, &izleme);
+            }
+        });
+    }
+
     // Ayrıl
     {
         let zayif = ui.as_weak();
         let oturum = oturum.clone();
         let rt = rt.handle().clone();
         let uyeler = uyeler.clone();
+        let yayin = yayin.clone();
+        let izleme = izleme.clone();
+        let nesil = izleme_nesli.clone();
         ui.on_ayril(move || {
+            yayini_durdur(&yayin);
+            nesil.fetch_add(1, Ordering::SeqCst);
+            if let Some(ui) = zayif.upgrade() {
+                izlemeyi_birak(&ui, &izleme);
+                ui.set_yayinda(false);
+            }
             if let Some(o) = oturum.lock().expect("kilit").take() {
                 rt.spawn(o.ayril());
             }
@@ -183,6 +339,7 @@ fn main() -> anyhow::Result<()> {
         let zayif = ui.as_weak();
         let oturum = oturum.clone();
         let uyeler = uyeler.clone();
+        let yayin = yayin.clone();
         zamanlayici.start(TimerMode::Repeated, YENILEME, move || {
             let Some(ui) = zayif.upgrade() else { return };
             if ui.get_sayfa() != 2 {
@@ -203,6 +360,12 @@ fn main() -> anyhow::Result<()> {
                     konusuyor: u.konusuyor,
                     ses: u.ses_yuzde as i32,
                     yol: u.yol.into(),
+                    yayinda: u.yayin.is_some(),
+                    yayin_bilgi: u
+                        .yayin
+                        .map(|y| format!("{}×{} • {} fps", y.genislik, y.yukseklik, y.fps))
+                        .unwrap_or_default()
+                        .into(),
                 })
                 .collect();
             let durum = durum_metni(o);
@@ -212,6 +375,32 @@ fn main() -> anyhow::Result<()> {
             if ui.get_durum_metni() != durum {
                 ui.set_durum_metni(durum.into());
             }
+
+            // Yayın sayaçları (saniyede bir).
+            let mut y = yayin.lock().expect("kilit");
+            if let Some(d) = y.as_mut() {
+                let s = d.goruntu.sayaclar();
+                if s.kaynak_kapandi {
+                    drop(y);
+                    yayini_durdur(&yayin);
+                    ui.set_yayinda(false);
+                    bildirim_ekle(&ui, "Paylaşılan pencere kapandı, yayın durdu".into());
+                } else if d.son_olcum.elapsed() >= Duration::from_secs(1) {
+                    let sn = d.son_olcum.elapsed().as_secs_f64();
+                    let mbit = (s.bayt - d.son_bayt) as f64 * 8.0 / sn / 1e6;
+                    let fps = (s.kodlanan - d.son_kare) as f64 / sn;
+                    let izleyici = d.verici.lock().expect("kilit").as_ref().map(|v| v.izleyici_sayisi()).unwrap_or(0);
+                    let b = &d.goruntu.bilgi;
+                    let metin = format!(
+                        "{}×{} • {:.0}/{} fps • {:.1} Mbit/sn • {} izleyici • {}",
+                        b.genislik, b.yukseklik, fps, b.fps, mbit, izleyici, b.kodlayici
+                    );
+                    d.son_olcum = Instant::now();
+                    d.son_bayt = s.bayt;
+                    d.son_kare = s.kodlanan;
+                    ui.set_yayin_durumu(metin.into());
+                }
+            }
         });
     }
 
@@ -219,13 +408,195 @@ fn main() -> anyhow::Result<()> {
 
     ui.run()?;
 
-    // Pencere kapandı: odadan düzgünce ayrıl.
+    // Pencere kapandı: yayını bitir, odadan düzgünce ayrıl.
+    yayini_durdur(&yayin);
+    if let Some(i) = izleme.lock().expect("kilit").take() {
+        (i.kapat)();
+    }
     if let Some(o) = oturum.lock().expect("kilit").take() {
         rt.block_on(async {
             let _ = tokio::time::timeout(Duration::from_secs(2), o.ayril()).await;
         });
     }
     Ok(())
+}
+
+fn kaynaklari_yenile(ui: &AnaPencere, k: &mut Kaynaklar, ekranlar_da: bool) {
+    if ekranlar_da {
+        k.ekranlar = yakalama::ekranlar();
+        let adlar: Vec<SharedString> = k.ekranlar.iter().map(|e| e.ad.clone().into()).collect();
+        ui.set_ekranlar(ModelRc::from(Rc::new(VecModel::from(adlar))));
+        if ui.get_secili_ekran() as usize >= k.ekranlar.len() {
+            ui.set_secili_ekran(0);
+        }
+    }
+    k.pencereler = yakalama::pencereler();
+    let adlar: Vec<SharedString> = k.pencereler.iter().map(|e| e.ad.clone().into()).collect();
+    ui.set_pencereler(ModelRc::from(Rc::new(VecModel::from(adlar))));
+    if ui.get_secili_pencere() as usize >= k.pencereler.len() {
+        ui.set_secili_pencere(0);
+    }
+}
+
+/// (Ayrı iş parçacığında) yakalama + kodlayıcıyı açar ve yayını odaya duyurur.
+fn yayin_baslat(
+    ayar: YayinAyari,
+    kaynak_adi: String,
+    zayif: slint::Weak<AnaPencere>,
+    oturum: OturumYuvasi,
+    yayin: YayinYuvasi,
+) {
+    yayini_durdur(&yayin);
+    let verici: Arc<Mutex<Option<YayinVerici>>> = Arc::new(Mutex::new(None));
+    let v = verici.clone();
+    let sonuc = Yayin::baslat(
+        ayar,
+        Box::new(move |k| {
+            if let Some(v) = &*v.lock().expect("kilit") {
+                v.kare_gonder(k.veri, k.anahtar, k.zaman_us);
+            }
+        }),
+    );
+    let g = match sonuc {
+        Ok(g) => g,
+        Err(e) => {
+            let m = format!("Yayın başlatılamadı: {e:#}");
+            let _ = zayif.upgrade_in_event_loop(move |ui| {
+                ui.set_yayin_durumu("".into());
+                bildirim_ekle(&ui, m);
+            });
+            return;
+        }
+    };
+    let b = g.bilgi.clone();
+    let Some(v) = oturum
+        .lock()
+        .expect("kilit")
+        .as_ref()
+        .map(|o| o.yayin_baslat(YayinOzeti { genislik: b.genislik, yukseklik: b.yukseklik, fps: b.fps }))
+    else {
+        g.durdur();
+        return;
+    };
+    let tetik = g.anahtar_kare_tetigi();
+    v.anahtar_kare_tetigi(move || tetik());
+    *verici.lock().expect("kilit") = Some(v);
+    *yayin.lock().expect("kilit") = Some(YayinDurumu {
+        goruntu: g,
+        verici,
+        son_olcum: Instant::now(),
+        son_bayt: 0,
+        son_kare: 0,
+    });
+    let m = format!(
+        "🖥 Yayın başladı: {} — {}×{} @ {} fps ({})",
+        kaynak_adi.split(" — ").next().unwrap_or(&kaynak_adi),
+        b.genislik,
+        b.yukseklik,
+        b.fps,
+        if b.donanim { "donanım kodlayıcı" } else { "yazılım kodlayıcı" }
+    );
+    let _ = zayif.upgrade_in_event_loop(move |ui| {
+        ui.set_yayinda(true);
+        ui.set_yayin_durumu(format!("{}×{} • {} fps • başlıyor", b.genislik, b.yukseklik, b.fps).into());
+        bildirim_ekle(&ui, m);
+    });
+}
+
+fn yayini_durdur(yayin: &YayinYuvasi) {
+    if let Some(d) = yayin.lock().expect("kilit").take() {
+        // Önce yakalamayı durdur, sonra duyuruyu kaldır (verici bırakılınca yayın biter).
+        d.goruntu.durdur();
+        d.verici.lock().expect("kilit").take();
+    }
+}
+
+fn izlemeyi_birak(ui: &AnaPencere, izleme: &IzlemeYuvasi) {
+    if let Some(i) = izleme.lock().expect("kilit").take() {
+        (i.kapat)();
+    }
+    ui.set_izlenen_id("".into());
+    ui.set_izlenen_kare(Image::default());
+}
+
+/// (Ayrı iş parçacığında) gelen kareleri çözer ve en sonuncusunu arayüze verir.
+/// Arayüz yetişemezse aradaki kareler gösterilmeden atlanır (gecikme birikmez).
+fn izleme_dongusu(
+    mut alici: cekirdek::yayin::YayinAlici,
+    id: SharedString,
+    nesil: u64,
+    zayif: slint::Weak<AnaPencere>,
+    izleme: IzlemeYuvasi,
+) {
+    let mut cozucu = match Cozucu::yeni() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing_hata(&zayif, format!("Çözücü açılamadı: {e:#}"));
+            return;
+        }
+    };
+    let son: Arc<Mutex<Option<SharedPixelBuffer<Rgb8Pixel>>>> = Arc::new(Mutex::new(None));
+    let mut rgb = Vec::new();
+    let (mut kare, mut bayt) = (0u64, 0u64);
+    let mut olcum = Instant::now();
+    let mut boyut = (0, 0);
+    while let Some(k) = alici.sonraki_bekle() {
+        kare += 1;
+        bayt += k.veri.len() as u64;
+        match cozucu.coz(&k.veri, &mut rgb) {
+            Ok(Some((w, h))) => {
+                boyut = (w, h);
+                let tampon = SharedPixelBuffer::<Rgb8Pixel>::clone_from_slice(&rgb, w, h);
+                let bostu = son.lock().expect("kilit").replace(tampon).is_none();
+                if bostu {
+                    let son = son.clone();
+                    let id = id.clone();
+                    let _ = zayif.upgrade_in_event_loop(move |ui| {
+                        if let Some(t) = son.lock().expect("kilit").take() {
+                            if ui.get_izlenen_id() == id {
+                                ui.set_izlenen_kare(Image::from_rgb8(t));
+                            }
+                        }
+                    });
+                }
+            }
+            Ok(None) => {}
+            Err(_) => alici.anahtar_iste(),
+        }
+        if olcum.elapsed() >= Duration::from_secs(1) {
+            let sn = olcum.elapsed().as_secs_f64();
+            let bilgi = format!(
+                "{}×{} • {:.0} fps • {:.1} Mbit/sn",
+                boyut.0,
+                boyut.1,
+                kare as f64 / sn,
+                bayt as f64 * 8.0 / sn / 1e6
+            );
+            (kare, bayt, olcum) = (0, 0, Instant::now());
+            let id = id.clone();
+            let _ = zayif.upgrade_in_event_loop(move |ui| {
+                if ui.get_izlenen_id() == id {
+                    ui.set_izleme_bilgi(bilgi.into());
+                }
+            });
+        }
+    }
+    // Yayın bitti (ya da izlemeyi bıraktık).
+    let hala_bu = izleme.lock().expect("kilit").as_ref().is_some_and(|i| i.nesil == nesil);
+    if hala_bu {
+        izleme.lock().expect("kilit").take();
+        let _ = zayif.upgrade_in_event_loop(move |ui| {
+            if ui.get_izlenen_id() == id {
+                ui.set_izlenen_id("".into());
+                ui.set_izlenen_kare(Image::default());
+                bildirim_ekle(&ui, "Yayın sona erdi".into());
+            }
+        });
+    }
+}
+
+fn tracing_hata(zayif: &slint::Weak<AnaPencere>, m: String) {
+    let _ = zayif.upgrade_in_event_loop(move |ui| bildirim_ekle(&ui, m));
 }
 
 fn bas_harf(ad: &str) -> String {
@@ -285,6 +656,49 @@ mod gelistirici {
                 });
                 zamanlayicilar.push(t);
             }
+        }
+
+        // SES_YAYIN_OTOMATIK_YAYIN=1: odaya girince paylaşım panelini açıp 1. ekranı paylaşır.
+        // ("panel" verilirse sadece paneli açar.)
+        if let Ok(deger) = std::env::var("SES_YAYIN_OTOMATIK_YAYIN") {
+            let sadece_panel = deger == "panel";
+            let zayif = ui.as_weak();
+            let mut adim = 0u32;
+            let t = Timer::default();
+            t.start(TimerMode::Repeated, Duration::from_millis(1000), move || {
+                let Some(ui) = zayif.upgrade() else { return };
+                if ui.get_sayfa() != 2 {
+                    return;
+                }
+                adim += 1;
+                if adim == 2 {
+                    ui.set_paylasim_acik(true);
+                    ui.invoke_paylasim_ac();
+                }
+                if adim == 4 && !sadece_panel {
+                    ui.invoke_yayin_baslat();
+                }
+            });
+            zamanlayicilar.push(t);
+        }
+
+        // SES_YAYIN_OTOMATIK_IZLE=1: odada yayın açan biri olunca izlemeye başlar.
+        if std::env::var("SES_YAYIN_OTOMATIK_IZLE").is_ok() {
+            let zayif = ui.as_weak();
+            let mut basladi = false;
+            let t = Timer::default();
+            t.start(TimerMode::Repeated, Duration::from_millis(1000), move || {
+                let Some(ui) = zayif.upgrade() else { return };
+                if basladi || ui.get_sayfa() != 2 {
+                    return;
+                }
+                let uyeler = ui.get_uyeler();
+                if let Some(u) = uyeler.iter().find(|u| u.yayinda && !u.ben) {
+                    basladi = true;
+                    ui.invoke_izle(u.id.clone());
+                }
+            });
+            zamanlayicilar.push(t);
         }
 
         if let Ok(klasor) = std::env::var("SES_YAYIN_GORUNTU") {

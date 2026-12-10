@@ -1,7 +1,7 @@
 // Ses Yayın — ana pencere.
 // Sayfalar: 0 = giriş, 1 = bağlanıyor, 2 = oda.
 
-import { Button, LineEdit, CheckBox, Slider, ScrollView } from "std-widgets.slint";
+import { Button, LineEdit, CheckBox, Slider, ScrollView, ComboBox } from "std-widgets.slint";
 
 export struct Uye {
     id: string,
@@ -13,6 +13,24 @@ export struct Uye {
     konusuyor: bool,
     ses: int,
     yol: string,
+    yayinda: bool,
+    yayin-bilgi: string,
+}
+
+// Kırmızı "CANLI" rozeti.
+component CanliRozet inherits Rectangle {
+    width: 40px;
+    height: 16px;
+    border-radius: 4px;
+    background: #da373c;
+    Text {
+        text: "CANLI";
+        color: white;
+        font-size: 9px;
+        font-weight: 800;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
 }
 
 global Renk {
@@ -55,7 +73,7 @@ component SimgeDugme inherits Rectangle {
     in property <string> ipucu;
     in property <bool> aktif;     // true = kapalı/uyarı durumu (kırmızı)
     callback tiklandi;
-    width: 36px;
+    width: 32px;
     height: 32px;
     border-radius: 6px;
     background: dokunma.has-hover ? #3f4147 : transparent;
@@ -149,6 +167,7 @@ component UyeSatiri inherits Rectangle {
             font-weight: 700;
             vertical-alignment: center;
         }
+        if uye.yayinda: CanliRozet { y: (parent.height - self.height) / 2; }
         if uye.ses != 100: Text {
             text: "%" + uye.ses;
             color: uye.ses == 0 ? Renk.kirmizi : #f0b232;
@@ -169,16 +188,24 @@ component UyeSatiri inherits Rectangle {
 component UyeKutusu inherits Rectangle {
     in property <Uye> uye;
     callback sag-tik(length, length);
+    callback izle(string);
     border-radius: 8px;
     background: Renk.koyu;
     border-width: uye.konusuyor ? 2px : 0px;
     border-color: Renk.yesil;
+    TouchArea {
+        pointer-event(e) => {
+            if (e.button == PointerEventButton.right && e.kind == PointerEventKind.up && !uye.ben) {
+                root.sag-tik(self.mouse-x, self.mouse-y);
+            }
+        }
+    }
     VerticalLayout {
         alignment: center;
-        spacing: 10px;
+        spacing: 8px;
         HorizontalLayout {
             alignment: center;
-            Avatar { harf: uye.bas-harf; konusuyor: uye.konusuyor; boyut: 72px; }
+            Avatar { harf: uye.bas-harf; konusuyor: uye.konusuyor; boyut: 64px; }
         }
         Text {
             text: uye.ad + (uye.ben ? " (sen)" : "");
@@ -187,17 +214,156 @@ component UyeKutusu inherits Rectangle {
             font-size: 14px;
         }
         Text {
-            text: uye.yol;
+            text: uye.yayinda ? uye.yayin-bilgi : uye.yol;
             color: Renk.soluk;
             horizontal-alignment: center;
             font-size: 11px;
         }
-    }
-    TouchArea {
-        pointer-event(e) => {
-            if (e.button == PointerEventButton.right && e.kind == PointerEventKind.up && !uye.ben) {
-                root.sag-tik(self.mouse-x, self.mouse-y);
+        if uye.yayinda && !uye.ben: HorizontalLayout {
+            alignment: center;
+            Button {
+                text: "📺 Yayını izle";
+                primary: true;
+                clicked => { root.izle(uye.id); }
             }
+        }
+    }
+    if uye.yayinda: CanliRozet { x: 10px; y: 10px; }
+}
+
+// Ekran paylaşımı ayarları: kaynak (tam ekran / uygulama), çözünürlük, fps.
+component PaylasimPaneli inherits Rectangle {
+    in property <[string]> ekranlar;
+    in property <[string]> pencereler;
+    in property <bool> yayinda;
+    in property <string> yayin-durumu;
+    in-out property <int> kaynak-modu;       // 0 = tam ekran, 1 = uygulama
+    in-out property <int> secili-ekran;
+    in-out property <int> secili-pencere;
+    in-out property <string> cozunurluk: "2K";
+    in-out property <string> fps: "60";
+    callback kapat();
+    callback baslat();
+    callback durdur();
+    callback yenile();
+
+    width: 420px;
+    height: icerik.preferred-height;
+    background: Renk.zemin;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: #3f4147;
+    // Panelin içine tıklama arkadaki kapatma alanına geçmesin.
+    TouchArea { }
+    icerik := VerticalLayout {
+        padding: 20px;
+        spacing: 10px;
+        HorizontalLayout {
+            Text { text: "Ekran paylaş"; color: Renk.yazi; font-size: 18px; font-weight: 700; }
+            SimgeDugme { metin: "×"; tiklandi => { root.kapat(); } }
+        }
+        if root.yayinda: VerticalLayout {
+            spacing: 10px;
+            HorizontalLayout {
+                spacing: 8px;
+                CanliRozet { y: (parent.height - self.height) / 2; }
+                Text { text: root.yayin-durumu; color: Renk.yazi; font-size: 13px; wrap: word-wrap; }
+            }
+            Button { text: "Yayını durdur"; clicked => { root.durdur(); } }
+        }
+        if !root.yayinda: VerticalLayout {
+            spacing: 10px;
+            Text { text: "KAYNAK"; color: Renk.soluk; font-size: 11px; font-weight: 700; }
+            HorizontalLayout {
+                spacing: 6px;
+                Button {
+                    text: "Tam ekran";
+                    primary: root.kaynak-modu == 0;
+                    clicked => { root.kaynak-modu = 0; }
+                }
+                Button {
+                    text: "🪟 Uygulama";
+                    primary: root.kaynak-modu == 1;
+                    clicked => { root.kaynak-modu = 1; root.yenile(); }
+                }
+            }
+            if root.kaynak-modu == 0: ComboBox {
+                model: root.ekranlar;
+                current-index <=> root.secili-ekran;
+            }
+            if root.kaynak-modu == 1: HorizontalLayout {
+                spacing: 6px;
+                ComboBox {
+                    model: root.pencereler;
+                    current-index <=> root.secili-pencere;
+                }
+                Button { text: "🔄"; width: 36px; clicked => { root.yenile(); } }
+            }
+            if root.kaynak-modu == 1 && root.pencereler.length == 0: Text {
+                text: "Paylaşılabilecek pencere bulunamadı.";
+                color: Renk.soluk;
+                font-size: 12px;
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                VerticalLayout {
+                    spacing: 6px;
+                    Text { text: "ÇÖZÜNÜRLÜK"; color: Renk.soluk; font-size: 11px; font-weight: 700; }
+                    ComboBox {
+                        model: ["2K", "4K", "1080p", "720p", "480p"];
+                        current-value <=> root.cozunurluk;
+                    }
+                }
+                VerticalLayout {
+                    spacing: 6px;
+                    Text { text: "KARE HIZI (FPS)"; color: Renk.soluk; font-size: 11px; font-weight: 700; }
+                    ComboBox {
+                        model: ["15", "30", "60", "120", "144", "180"];
+                        current-value <=> root.fps;
+                    }
+                }
+            }
+            Text {
+                text: "Ekranın çözünürlüğünden büyük seçilirse ekranın kendi çözünürlüğü kullanılır. Bağlantın yetmezse düşür.";
+                color: Renk.soluk;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+            Button {
+                text: "Yayını başlat";
+                primary: true;
+                enabled: root.kaynak-modu == 0 || root.pencereler.length > 0;
+                clicked => { root.baslat(); }
+            }
+        }
+    }
+}
+
+// Ana alanda izlenen yayın.
+component YayinGorunumu inherits Rectangle {
+    in property <image> kare;
+    in property <string> ad;
+    in property <string> bilgi;
+    callback kapat();
+    background: black;
+    Image {
+        width: parent.width;
+        height: parent.height;
+        source: root.kare;
+        image-fit: contain;
+    }
+    Rectangle {
+        y: 0;
+        height: 40px;
+        background: #000000a0;
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 6px;
+            spacing: 8px;
+            CanliRozet { y: (parent.height - self.height) / 2; }
+            Text { text: root.ad; color: white; font-weight: 700; vertical-alignment: center; }
+            Text { text: root.bilgi; color: #c0c0c0; font-size: 12px; vertical-alignment: center; horizontal-alignment: left; }
+            SimgeDugme { y: (parent.height - self.height) / 2; metin: "×"; tiklandi => { root.kapat(); } }
         }
     }
 }
@@ -291,12 +457,34 @@ component OdaSayfasi inherits Rectangle {
     in property <bool> mik-kapali;
     in property <bool> sagir;
     in-out property <bool> host-olabilirim;
+    // Ekran paylaşımı
+    in property <[string]> ekranlar;
+    in property <[string]> pencereler;
+    in property <bool> yayinda;
+    in property <string> yayin-durumu;
+    in-out property <int> kaynak-modu;
+    in-out property <int> secili-ekran;
+    in-out property <int> secili-pencere;
+    in-out property <string> cozunurluk;
+    in-out property <string> fps;
+    // İzlenen yayın
+    in property <string> izlenen-id;
+    in property <string> izlenen-ad;
+    in property <image> izlenen-kare;
+    in property <string> izleme-bilgi;
     callback mik-degistir();
     callback sagir-degistir();
     callback ayril();
     callback ses-ayarla(string, int);
     callback host-olabilir-degistir(bool);
+    callback paylasim-ac();
+    callback pencere-yenile();
+    callback yayin-baslat();
+    callback yayin-durdur();
+    callback izle(string);
+    callback izlemeyi-birak();
 
+    in-out property <bool> paylasim-acik;
     property <string> menu-id;
     property <string> menu-ad;
     property <int> menu-ses: 100;
@@ -432,7 +620,7 @@ component OdaSayfasi inherits Rectangle {
                     HorizontalLayout {
                         padding-left: 8px;
                         padding-right: 6px;
-                        spacing: 6px;
+                        spacing: 2px;
                         Avatar {
                             harf: root.ben-harf;
                             boyut: 32px;
@@ -454,6 +642,15 @@ component OdaSayfasi inherits Rectangle {
                             aktif: root.sagir;
                             y: (parent.height - self.height) / 2;
                             tiklandi => { root.sagir-degistir(); }
+                        }
+                        SimgeDugme {
+                            metin: "💻";
+                            aktif: root.yayinda;
+                            y: (parent.height - self.height) / 2;
+                            tiklandi => {
+                                root.paylasim-acik = true;
+                                root.paylasim-ac();
+                            }
                         }
                         SimgeDugme {
                             metin: "📞";
@@ -479,7 +676,13 @@ component OdaSayfasi inherits Rectangle {
                 }
             }
             Rectangle { height: 1px; background: Renk.koyu; }
-            ScrollView {
+            if root.izlenen-id != "": YayinGorunumu {
+                kare: root.izlenen-kare;
+                ad: root.izlenen-ad;
+                bilgi: root.izleme-bilgi;
+                kapat => { root.izlemeyi-birak(); }
+            }
+            if root.izlenen-id == "": ScrollView {
                 // Kutucuk ızgarası: genişliğe göre sütun sayısı
                 property <int> sutun: Math.max(1, Math.floor((self.visible-width - 16px) / 236px));
                 property <length> kutu-g: (self.visible-width - 16px - (sutun - 1) * 12px) / sutun;
@@ -491,6 +694,7 @@ component OdaSayfasi inherits Rectangle {
                     width: kutu-g;
                     height: 180px;
                     sag-tik(x, y) => { root.menu-ac(u, self.absolute-position.x - root.absolute-position.x + x, self.absolute-position.y - root.absolute-position.y + y); }
+                    izle(id) => { root.izle(id); }
                 }
             }
             // Bildirimler (son birkaç olay)
@@ -511,6 +715,29 @@ component OdaSayfasi inherits Rectangle {
         ad: root.menu-ad;
         ses: root.menu-ses;
         degisti(v) => { root.ses-ayarla(root.menu-id, v); }
+    }
+
+    // Ekran paylaşımı paneli (koyu arka planın üstünde, dışına tıklayınca kapanır).
+    if root.paylasim-acik: Rectangle {
+        background: #000000a0;
+        TouchArea { clicked => { root.paylasim-acik = false; } }
+        PaylasimPaneli {
+            x: (parent.width - self.width) / 2;
+            y: Math.max(20px, (parent.height - self.height) / 2);
+            ekranlar: root.ekranlar;
+            pencereler: root.pencereler;
+            yayinda: root.yayinda;
+            yayin-durumu: root.yayin-durumu;
+            kaynak-modu <=> root.kaynak-modu;
+            secili-ekran <=> root.secili-ekran;
+            secili-pencere <=> root.secili-pencere;
+            cozunurluk <=> root.cozunurluk;
+            fps <=> root.fps;
+            kapat => { root.paylasim-acik = false; }
+            yenile => { root.pencere-yenile(); }
+            baslat => { root.yayin-baslat(); }
+            durdur => { root.yayin-durdur(); }
+        }
     }
 }
 
@@ -535,6 +762,20 @@ export component AnaPencere inherits Window {
     in-out property <[string]> bildirimler;
     in-out property <bool> mik-kapali;
     in-out property <bool> sagir;
+    in-out property <[string]> ekranlar;
+    in-out property <[string]> pencereler;
+    in-out property <bool> yayinda;
+    in-out property <string> yayin-durumu;
+    in-out property <int> kaynak-modu: 0;
+    in-out property <int> secili-ekran: 0;
+    in-out property <int> secili-pencere: 0;
+    in-out property <string> cozunurluk: "2K";
+    in-out property <string> fps: "60";
+    in-out property <string> izlenen-id;
+    in-out property <string> izlenen-ad;
+    in-out property <image> izlenen-kare;
+    in-out property <string> izleme-bilgi;
+    in-out property <bool> paylasim-acik;
 
     callback katil();
     pure callback sifre-uret() -> string;
@@ -543,6 +784,12 @@ export component AnaPencere inherits Window {
     callback ayril();
     callback ses-ayarla(string, int);
     callback host-olabilir-degistir(bool);
+    callback paylasim-ac();
+    callback pencere-yenile();
+    callback yayin-baslat();
+    callback yayin-durdur();
+    callback izle(string);
+    callback izlemeyi-birak();
 
     if root.sayfa < 2: GirisSayfasi {
         sunucu-adi <=> root.sunucu-adi;
@@ -570,5 +817,25 @@ export component AnaPencere inherits Window {
         sagir-degistir => { root.sagir-degistir(); }
         ayril => { root.ayril(); }
         ses-ayarla(id, v) => { root.ses-ayarla(id, v); }
+        ekranlar: root.ekranlar;
+        pencereler: root.pencereler;
+        yayinda: root.yayinda;
+        yayin-durumu: root.yayin-durumu;
+        kaynak-modu <=> root.kaynak-modu;
+        secili-ekran <=> root.secili-ekran;
+        secili-pencere <=> root.secili-pencere;
+        cozunurluk <=> root.cozunurluk;
+        fps <=> root.fps;
+        izlenen-id: root.izlenen-id;
+        izlenen-ad: root.izlenen-ad;
+        izlenen-kare: root.izlenen-kare;
+        izleme-bilgi: root.izleme-bilgi;
+        paylasim-acik <=> root.paylasim-acik;
+        paylasim-ac => { root.paylasim-ac(); }
+        pencere-yenile => { root.pencere-yenile(); }
+        yayin-baslat => { root.yayin-baslat(); }
+        yayin-durdur => { root.yayin-durdur(); }
+        izle(id) => { root.izle(id); }
+        izlemeyi-birak => { root.izlemeyi-birak(); }
     }
 }

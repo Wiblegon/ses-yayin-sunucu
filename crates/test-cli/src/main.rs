@@ -47,6 +47,34 @@ enum Komut {
     OzTest,
     /// Faz 4 testi: host devri (düzgün çıkış, çökme), iki host yarışı, host olamayanların beklemesi.
     DevirTest,
+    /// Faz 5 ağ testi: bir oturum ekranını paylaşır, diğerleri ağ üzerinden izler.
+    YayinTest {
+        #[arg(long, default_value = "2K")]
+        coz: String,
+        #[arg(long, default_value_t = 60)]
+        fps: u32,
+        #[arg(long, default_value_t = 8)]
+        sure: u64,
+        #[arg(long, default_value_t = 2)]
+        izleyici: usize,
+    },
+    /// Faz 5 yerel testi: ekranı yakala → kodla → çöz, ölç.
+    GoruntuTest {
+        /// 480p / 720p / 1080p / 2K / 4K
+        #[arg(long, default_value = "2K")]
+        coz: String,
+        #[arg(long, default_value_t = 60)]
+        fps: u32,
+        /// Saniye
+        #[arg(long, default_value_t = 6)]
+        sure: u64,
+        /// Son çözülen kareyi bu BMP dosyasına kaydet
+        #[arg(long)]
+        kayit: Option<String>,
+        /// Ekran yerine adında bu geçen pencereyi paylaş
+        #[arg(long)]
+        pencere: Option<String>,
+    },
     /// (Test için) Sessiz host: ses cihazı açmadan odaya katılır ve öldürülene kadar bekler.
     #[command(hide = true)]
     HostCalistir {
@@ -80,6 +108,10 @@ async fn main() -> Result<()> {
         Komut::SesOzTest { kisi } => ses_oz_test(kisi).await,
         Komut::OzTest => oz_test().await,
         Komut::DevirTest => devir::calistir().await,
+        Komut::YayinTest { coz, fps, sure, izleyici } => yayin_test::calistir(&coz, fps, sure, izleyici).await,
+        Komut::GoruntuTest { coz, fps, sure, kayit, pencere } => {
+            tokio::task::spawn_blocking(move || goruntu_test::calistir(&coz, fps, sure, kayit, pencere)).await?
+        }
         Komut::HostCalistir { ad, sifre } => {
             let o = OdaOturumu::katil(KatilmaAyari {
                 ad,
@@ -97,6 +129,8 @@ async fn main() -> Result<()> {
 }
 
 mod devir;
+mod goruntu_test;
+mod yayin_test;
 
 async fn katil(ayar: KatilmaAyari) -> Result<()> {
     println!("Odaya katılınıyor (anahtar türetme + DHT birkaç saniye sürer)...");

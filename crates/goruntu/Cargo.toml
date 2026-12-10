@@ -1,0 +1,24 @@
+[package]
+name = "goruntu"
+version = "0.1.0"
+edition = "2024"
+description = "Ekran yakalama, H.264 kodlama/çözme (Faz 5)"
+
+[dependencies]
+anyhow = "1"
+openh264 = "0.9.10"
+tracing = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-capture = "2.0.1"
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+] }

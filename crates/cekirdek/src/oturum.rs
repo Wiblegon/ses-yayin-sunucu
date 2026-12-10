@@ -28,6 +28,7 @@ use crate::bulusma::{Bulusma, YENILEME_ARALIGI};
 use crate::oda::OdaAnahtari;
 use crate::ses::aygit::{self, SesAygitlari};
 use crate::ses::{KisaId, SesMotoru, kisa_id};
+use crate::yayin::{YayinAlici, YayinOzeti, YayinVerici, Yayinci};
 
 /// Bu sayıya kadar (dahil) herkes herkese doğrudan gönderir.
 pub const DOGRUDAN_SINIR: usize = 8;
@@ -51,10 +52,17 @@ pub struct UyeOzet {
     pub ad: String,
     pub host: bool,
     pub host_olabilir: bool,
+    /// Ekran paylaşıyorsa yayın bilgisi.
+    #[serde(default)]
+    pub yayin: Option<YayinOzeti>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum Kontrol {
+    /// Yeni akışta ilk mesaj: "senin yayınını izlemek istiyorum".
+    Izle,
+    /// Üye → host: ekran paylaşımına başladım / bitirdim.
+    Yayin(Option<YayinOzeti>),
     /// Bağlanan → karşı taraf, ilk mesaj: "seni host olarak arıyorum".
     Merhaba { host_olabilir: bool },
     /// Bağlanan → karşı taraf, ilk mesaj: "üyeler arası doğrudan ses bağlantısı".
@@ -89,6 +97,7 @@ pub struct UyeGorunum {
     pub host_olabilir: bool,
     pub ben: bool,
     pub konusuyor: bool,
+    pub yayin: Option<YayinOzeti>,
     /// Sesi: 0-500 (%).
     pub ses_yuzde: u16,
     /// Bu kişiye bağlantı yolu ("doğrudan P2P, RTT 12 ms" gibi). Kendim için boş.
@@ -111,6 +120,7 @@ struct Baglanti {
     /// Host tarafında: bu üyeye kontrol mesajı göndermek için. `None` = üyeler arası doğrudan bağlantı.
     kontrol: Option<mpsc::UnboundedSender<Kontrol>>,
     host_olabilir: bool,
+    yayin: Option<YayinOzeti>,
 }
 
 struct Durum {
@@ -126,6 +136,7 @@ struct Durum {
     ben_host_olabilir: bool,
     /// Üye tarafında: host'a mesaj göndermek için.
     host_kontrol: Option<mpsc::UnboundedSender<Kontrol>>,
+    ben_yayin: Option<YayinOzeti>,
 }
 
 struct Ic {
@@ -139,6 +150,7 @@ struct Ic {
     /// Sadece host iken çalışan görevler (DHT yenileme, çakışma denetimi).
     host_gorevleri: Mutex<Vec<JoinHandle<()>>>,
     ayriliyor: AtomicBool,
+    yayinci: Mutex<Option<Arc<Yayinci>>>,
 }
 
 pub struct OdaOturumu {
@@ -172,12 +184,14 @@ impl OdaOturumu {
                 host_rtt: None,
                 ben_host_olabilir: ayar.host_olabilir,
                 host_kontrol: None,
+                ben_yayin: None,
             }),
             dugum,
             olay,
             gorevler: Mutex::new(Vec::new()),
             host_gorevleri: Mutex::new(Vec::new()),
             ayriliyor: AtomicBool::new(false),
+            yayinci: Mutex::new(None),
         });
 
         ic.gorev(kabul_dongusu(ic.clone()));
@@ -261,6 +275,7 @@ impl OdaOturumu {
                     host: u.host,
                     host_olabilir: if u.id == ben { d.ben_host_olabilir } else { u.host_olabilir },
                     ben: u.id == ben,
+                    yayin: if u.id == ben { d.ben_yayin } else { u.yayin },
                     konusuyor: if u.id == ben {
                         !self.ic.motor.mikrofon_kapali_mi() && self.ic.motor.mikrofon_seviyesi() > 0.003
                     } else {
@@ -290,10 +305,70 @@ impl OdaOturumu {
         self.ic.motor.sagir_yap(sagir);
     }
 
+    /// Ekran paylaşımını odaya duyurur. Dönen uca kodlanmış kareler verilir; bırakılınca yayın biter.
+    pub fn yayin_baslat(&self, ozet: YayinOzeti) -> YayinVerici {
+        let yayinci = Yayinci::yeni(ozet);
+        if let Some(eski) = self.ic.yayinci.lock().expect("kilit").replace(yayinci.clone()) {
+            eski.kapat();
+        }
+        self.ic.yayin_duyur(Some(ozet));
+        let ic = Arc::downgrade(&self.ic);
+        let bu = Arc::downgrade(&yayinci);
+        YayinVerici {
+            yayinci,
+            bitir: Some(Box::new(move || {
+                let Some(ic) = ic.upgrade() else { return };
+                let mut y = ic.yayinci.lock().expect("kilit");
+                // Bu yayın hâlâ geçerliyse kapat (arada yenisi başladıysa dokunma).
+                if y.as_ref().is_some_and(|y| bu.upgrade().is_some_and(|b| Arc::ptr_eq(y, &b))) {
+                    if let Some(y) = y.take() {
+                        y.kapat();
+                    }
+                    drop(y);
+                    ic.yayin_duyur(None);
+                }
+            })),
+        }
+    }
+
+    /// Bir üyenin yayınını izlemeye başlar. Bağlantı yoksa doğrudan bağlanır.
+    /// (Dönen iş oturuma referans tutmaz; oturum kilidi bırakıldıktan sonra beklenebilir.)
+    pub fn izle(&self, yayinci: EndpointId) -> impl std::future::Future<Output = Result<YayinAlici>> + Send + 'static {
+        izle_ic(self.ic.clone(), yayinci)
+    }
+}
+
+async fn izle_ic(ic: Arc<Ic>, yayinci: EndpointId) -> Result<YayinAlici> {
+    {
+        let ic = &ic;
+        if yayinci == ic.dugum.id() {
+            bail!("kendi yayınını izleyemezsin");
+        }
+        let conn = ic.durum.lock().expect("kilit").baglantilar.get(&yayinci).map(|b| b.conn.clone());
+        let conn = match conn {
+            Some(c) => c,
+            None => {
+                let e = ic.dugum.baglan(yayinci).await.context("yayıncıya bağlanılamadı")?;
+                let (conn, ad, mut gonder, al) = e.parcala();
+                ag::kontrol_yaz(&mut gonder, &Kontrol::Es).await?;
+                dogrudan_es(ic.clone(), conn.clone(), ad, gonder, al);
+                conn
+            }
+        };
+        let (mut gonder, al) = conn.open_bi().await.context("izleme akışı açılamadı")?;
+        ag::kontrol_yaz(&mut gonder, &Kontrol::Izle).await?;
+        Ok(YayinAlici::baslat(yayinci, gonder, al))
+    }
+}
+
+impl OdaOturumu {
     /// Odadan düzgünce ayrılır. Host isem halefimi herkese bildiririm.
     pub async fn ayril(self) {
         let ic = &self.ic;
         ic.ayriliyor.store(true, Ordering::SeqCst);
+        if let Some(y) = ic.yayinci.lock().expect("kilit").take() {
+            y.kapat();
+        }
         if ic.ben_host() {
             let (halef, uyeler) = {
                 let d = ic.durum.lock().expect("kilit");
@@ -406,6 +481,20 @@ impl Ic {
         self.motor.hedefleri_ayarla(hedefler);
     }
 
+    /// Yayın durumumu duyur: host isem listeyi yayınla, üye isem host'a bildir.
+    fn yayin_duyur(&self, yayin: Option<YayinOzeti>) {
+        let host_kontrol = {
+            let mut d = self.durum.lock().expect("kilit");
+            d.ben_yayin = yayin;
+            d.host_kontrol.clone()
+        };
+        if self.ben_host() {
+            self.durum_yayinla();
+        } else if let Some(k) = host_kontrol {
+            let _ = k.send(Kontrol::Yayin(yayin));
+        }
+    }
+
     /// Host: güncel üye listesini herkese yolla.
     fn durum_yayinla(&self) {
         let ben = self.dugum.id();
@@ -415,11 +504,18 @@ impl Ic {
             ad: self.takma_ad.clone(),
             host: true,
             host_olabilir: d.ben_host_olabilir,
+            yayin: d.ben_yayin,
         }];
         let sira = d.sira.clone();
         for id in sira {
             if let Some(b) = d.baglantilar.get(&id).filter(|b| b.kontrol.is_some()) {
-                uyeler.push(UyeOzet { id, ad: b.ad.clone(), host: false, host_olabilir: b.host_olabilir });
+                uyeler.push(UyeOzet {
+                    id,
+                    ad: b.ad.clone(),
+                    host: false,
+                    host_olabilir: b.host_olabilir,
+                    yayin: b.yayin,
+                });
             }
         }
         d.dagitim = if uyeler.len() <= DOGRUDAN_SINIR { Dagitim::Dogrudan } else { Dagitim::HostUzerinden };
@@ -585,7 +681,10 @@ fn yeni_uye(ic: Arc<Ic>, conn: Connection, ad: String, gonder: SendStream, al: R
     let (ktx, krx) = mpsc::unbounded_channel();
     {
         let mut d = ic.durum.lock().expect("kilit");
-        d.baglanti_ekle(id, Baglanti { conn: conn.clone(), ad: ad.clone(), kontrol: Some(ktx.clone()), host_olabilir });
+        d.baglanti_ekle(
+            id,
+            Baglanti { conn: conn.clone(), ad: ad.clone(), kontrol: Some(ktx.clone()), host_olabilir, yayin: None },
+        );
         if !d.sira.contains(&id) {
             d.sira.push(id);
         }
@@ -594,6 +693,7 @@ fn yeni_uye(ic: Arc<Ic>, conn: Connection, ad: String, gonder: SendStream, al: R
     ic.durum_yayinla();
     ic.hedefleri_guncelle();
 
+    ic.gorev(akis_kabul(ic.clone(), conn.clone()));
     ic.gorev(kontrol_yazici(gonder, krx));
     ic.gorev(host_kontrol_okuyucu(ic.clone(), id, al, ktx));
     let ic2 = ic.clone();
@@ -629,7 +729,14 @@ fn host_baglantisi(ic: Arc<Ic>, conn: Connection, ad: String, gonder: SendStream
         d.host_kontrol = Some(ktx.clone());
         d.host_rtt = None;
         d.sira.clear();
-        d.baglanti_ekle(id, Baglanti { conn: conn.clone(), ad: ad.clone(), kontrol: None, host_olabilir: true });
+        d.baglanti_ekle(
+            id,
+            Baglanti { conn: conn.clone(), ad: ad.clone(), kontrol: None, host_olabilir: true, yayin: None },
+        );
+        // Yayındaysam yeni host'a da bildir.
+        if let Some(y) = d.ben_yayin {
+            let _ = ktx.send(Kontrol::Yayin(Some(y)));
+        }
         d.nesil
     };
     // Host değilim artık (çakışmada teslim olduysam host görevlerim dursun).
@@ -637,6 +744,7 @@ fn host_baglantisi(ic: Arc<Ic>, conn: Connection, ad: String, gonder: SendStream
     ic.hedefleri_guncelle();
     ic.olay(OdaOlayi::HostDegisti { ad, ben: false });
 
+    ic.gorev(akis_kabul(ic.clone(), conn.clone()));
     ic.gorev(kontrol_yazici(gonder, krx));
     {
         let ktx = ktx.clone();
@@ -719,9 +827,10 @@ fn dogrudan_es(ic: Arc<Ic>, conn: Connection, ad: String, gonder: SendStream, al
             conn.close(0u32.into(), b"zaten bagli");
             return;
         }
-        d.baglanti_ekle(id, Baglanti { conn: conn.clone(), ad, kontrol: None, host_olabilir: false });
+        d.baglanti_ekle(id, Baglanti { conn: conn.clone(), ad, kontrol: None, host_olabilir: false, yayin: None });
     }
     ic.hedefleri_guncelle();
+    ic.gorev(akis_kabul(ic.clone(), conn.clone()));
     let ic2 = ic.clone();
     ic.gorev(async move {
         // Kontrol akışını açık tut (kapatılırsa karşı taraf bağlantıyı bitmiş sanmasın).
@@ -730,6 +839,26 @@ fn dogrudan_es(ic: Arc<Ic>, conn: Connection, ad: String, gonder: SendStream, al
         ic2.durum.lock().expect("kilit").baglanti_sil(&id, &conn);
         ic2.hedefleri_guncelle();
     });
+}
+
+/// Bağlantıda karşı tarafın açtığı yeni akışları karşılar (şimdilik: yayın izleme istekleri).
+async fn akis_kabul(ic: Arc<Ic>, conn: Connection) {
+    let id = conn.remote_id();
+    while let Ok((gonder, mut al)) = conn.accept_bi().await {
+        let ic = ic.clone();
+        tokio::spawn(async move {
+            let ilk = tokio::time::timeout(ILK_MESAJ_SURESI, ag::kontrol_oku::<Kontrol>(&mut al)).await;
+            if let Ok(Ok(Some(Kontrol::Izle))) = ilk {
+                let yayinci = ic.yayinci.lock().expect("kilit").clone();
+                if let Some(y) = yayinci {
+                    y.izleyici_ekle(id, gonder, al);
+                    let ad = ic.ad_bul(&id);
+                    ic.olay(OdaOlayi::Bilgi(format!("{ad} yayınını izliyor")));
+                }
+                // Yayın yoksa akışlar bırakılır; izleyici akışın bittiğini görür.
+            }
+        });
+    }
 }
 
 async fn kontrol_yazici(mut gonder: SendStream, mut rx: mpsc::UnboundedReceiver<Kontrol>) {
@@ -749,6 +878,12 @@ async fn host_kontrol_okuyucu(ic: Arc<Ic>, uye: EndpointId, mut al: RecvStream, 
             Kontrol::HostOlabilir(o) => {
                 if let Some(b) = ic.durum.lock().expect("kilit").baglantilar.get_mut(&uye) {
                     b.host_olabilir = o;
+                }
+                ic.durum_yayinla();
+            }
+            Kontrol::Yayin(y) => {
+                if let Some(b) = ic.durum.lock().expect("kilit").baglantilar.get_mut(&uye) {
+                    b.yayin = y;
                 }
                 ic.durum_yayinla();
             }
@@ -898,7 +1033,7 @@ mod testler {
 
     fn uye(n: u8, host: bool, olabilir: bool) -> UyeOzet {
         let id = iroh::SecretKey::from_bytes(&[n; 32]).public();
-        UyeOzet { id, ad: format!("U{n}"), host, host_olabilir: olabilir }
+        UyeOzet { id, ad: format!("U{n}"), host, host_olabilir: olabilir, yayin: None }
     }
 
     #[test]

@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0.105"
 cekirdek = { version = "0.1.0", path = "../cekirdek" }
+goruntu = { path = "../goruntu" }
 iroh = "1.6.0"
 # Yazılım çizici: OpenGL'e göre boşta ~50 MB daha az RAM, sadece değişen bölgeyi çizer.
 # Ekran paylaşımı izleme (Faz 5) gerekirse GPU çiziciye dönülebilir.
