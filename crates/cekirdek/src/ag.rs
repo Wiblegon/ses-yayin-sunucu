@@ -4,12 +4,12 @@
 //! o bağlantının TLS oturumuna bağlı bir kanıtla gösterir. Kanıt tutmazsa bağlantı kapanır.
 //! Şifreyi bilmeyen biri host'un adresini bulsa bile odaya giremez.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use iroh::{
     Endpoint, EndpointId,
-    endpoint::{Connection, RecvStream, SendStream, presets},
+    endpoint::{Connection, Incoming, RecvStream, SendStream, presets},
 };
 
 use crate::oda::{OdaAnahtari, Rol};
@@ -85,19 +85,20 @@ impl Dugum {
             .context("el sıkışma zaman aşımı")?
     }
 
-    /// Sıradaki gelen bağlantıyı kabul edip doğrular. Uç nokta kapanınca `None`.
-    pub async fn kabul_et(&self) -> Option<Result<Eslesme>> {
-        let gelen = self.endpoint.accept().await?;
-        let dugum = self.clone();
-        Some(
-            async move {
-                let baglanti = gelen.await.context("gelen bağlantı kurulamadı")?;
-                tokio::time::timeout(EL_SIKISMA_SURESI, dugum.el_sikis_host(baglanti))
-                    .await
-                    .context("el sıkışma zaman aşımı")?
-            }
-            .await,
-        )
+    /// Sıradaki gelen bağlantı girişimi. Uç nokta kapanınca `None`.
+    /// Doğrulama `gelen_dogrula` ile ayrı görevde yapılır ki yavaş biri diğerlerini bekletmesin.
+    pub async fn sonraki_gelen(&self) -> Option<Incoming> {
+        self.endpoint.accept().await
+    }
+
+    /// Gelen bağlantıyı kurar ve oda doğrulamasını yapar.
+    pub async fn gelen_dogrula(&self, gelen: Incoming) -> Result<Eslesme> {
+        tokio::time::timeout(EL_SIKISMA_SURESI, async {
+            let baglanti = gelen.await.context("gelen bağlantı kurulamadı")?;
+            self.el_sikis_host(baglanti).await
+        })
+        .await
+        .context("el sıkışma zaman aşımı")?
     }
 
     pub async fn kapat(&self) {
@@ -152,35 +153,53 @@ impl Eslesme {
         self.baglanti.remote_id()
     }
 
-    /// Uygulama seviyesinde gidiş-dönüş süresi ölçer (karşı taraf `yankila` çalıştırmalı).
-    pub async fn ping(&mut self) -> Result<Duration> {
-        let basla = Instant::now();
-        self.gonder.write_all(&[0x50]).await.context("ping yazılamadı")?;
-        let mut b = [0u8; 1];
-        self.al.read_exact(&mut b).await.context("ping cevabı gelmedi")?;
-        Ok(basla.elapsed())
-    }
-
-    /// Gelen pingleri bağlantı kapanana kadar geri yollar.
-    pub async fn yankila(&mut self) -> Result<()> {
-        let mut b = [0u8; 1];
-        while self.al.read_exact(&mut b).await.is_ok() {
-            self.gonder.write_all(&b).await?;
-        }
-        Ok(())
+    /// Kontrol akışını yazma/okuma uçlarına ayırır (ayrı görevlerde kullanmak için).
+    pub fn parcala(self) -> (Connection, String, SendStream, RecvStream) {
+        (self.baglanti, self.karsi_ad, self.gonder, self.al)
     }
 
     /// Seçili ağ yolu: doğrudan mı, aktarıcı üzerinden mi, ve QUIC'in ölçtüğü RTT.
     pub fn yol_bilgisi(&self) -> String {
-        let yollar = self.baglanti.paths();
-        match yollar.iter().find(|y| y.is_selected()) {
-            Some(y) => {
-                let tur = if y.is_relay() { "aktarıcı (relay)" } else { "doğrudan P2P" };
-                format!("{tur}, RTT {:.1} ms", y.rtt().as_secs_f64() * 1000.0)
-            }
-            None => "yol yok".to_string(),
-        }
+        yol_bilgisi(&self.baglanti)
     }
+}
+
+/// Seçili ağ yolu: doğrudan mı, aktarıcı üzerinden mi, ve QUIC'in ölçtüğü RTT.
+pub fn yol_bilgisi(baglanti: &Connection) -> String {
+    let yollar = baglanti.paths();
+    match yollar.iter().find(|y| y.is_selected()) {
+        Some(y) => {
+            let tur = if y.is_relay() { "aktarıcı (relay)" } else { "doğrudan P2P" };
+            format!("{tur}, RTT {:.1} ms", y.rtt().as_secs_f64() * 1000.0)
+        }
+        None => "yol yok".to_string(),
+    }
+}
+
+/// Kontrol mesajı yazar: [uzunluk u32 LE][JSON].
+pub async fn kontrol_yaz<T: serde::Serialize>(gonder: &mut SendStream, mesaj: &T) -> Result<()> {
+    let json = serde_json::to_vec(mesaj)?;
+    let mut buf = Vec::with_capacity(4 + json.len());
+    buf.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&json);
+    gonder.write_all(&buf).await.context("kontrol mesajı yazılamadı")?;
+    Ok(())
+}
+
+/// Kontrol mesajı okur. Akış düzgün kapandıysa `None`.
+pub async fn kontrol_oku<T: serde::de::DeserializeOwned>(al: &mut RecvStream) -> Result<Option<T>> {
+    const MAKS: usize = 1 << 20;
+    let mut uzunluk = [0u8; 4];
+    if al.read_exact(&mut uzunluk).await.is_err() {
+        return Ok(None);
+    }
+    let uzunluk = u32::from_le_bytes(uzunluk) as usize;
+    if uzunluk > MAKS {
+        bail!("kontrol mesajı çok büyük ({uzunluk} bayt)");
+    }
+    let mut json = vec![0u8; uzunluk];
+    al.read_exact(&mut json).await.context("kontrol mesajı yarım kaldı")?;
+    Ok(Some(serde_json::from_slice(&json).context("kontrol mesajı çözülemedi")?))
 }
 
 fn oturum_degeri(baglanti: &Connection) -> Result<[u8; 32]> {

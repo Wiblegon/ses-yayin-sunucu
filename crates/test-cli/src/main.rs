@@ -1,13 +1,16 @@
-//! Faz 1 test aracı: isim + şifre ile odayı bul, host ol ya da host'a bağlan, gecikmeyi ölç.
+//! Test aracı: odaya sesli katılma, cihaz testi ve tek bilgisayarda uçtan uca ses testi.
 
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
-use cekirdek::{Bulusma, Dugum, OdaAnahtari, bulusma::YENILEME_ARALIGI, sifre_uret};
+use anyhow::{Context, Result, bail};
+use cekirdek::oturum::{self, Dagitim, KatilmaAyari, OdaOlayi, OdaOturumu};
+use cekirdek::ses::{CERCEVE, SesMotoru, aygit};
+use cekirdek::{Bulusma, Dugum, OdaAnahtari, sifre_uret};
 use clap::{Parser, Subcommand};
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 #[derive(Parser)]
-#[command(about = "ses-yayin-sunucu Faz 1 bağlantı testi")]
+#[command(about = "ses-yayin-sunucu test aracı")]
 struct Arg {
     #[command(subcommand)]
     komut: Komut,
@@ -17,7 +20,7 @@ struct Arg {
 enum Komut {
     /// Yeni bir 32 karakterlik oda şifresi üretir.
     Sifre,
-    /// Odaya katılır: host varsa ona bağlanır, yoksa host olur.
+    /// Odaya sesli katılır: host varsa ona bağlanır, yoksa host olur.
     Katil {
         /// Sunucu (oda) adı
         #[arg(long)]
@@ -32,7 +35,15 @@ enum Komut {
         #[arg(long)]
         host_olamam: bool,
     },
-    /// Tek bilgisayarda iki düğümle uçtan uca dener (DHT dahil).
+    /// Mikrofon ve hoparlörü açıp 5 sn mikrofon seviyesini gösterir.
+    Cihazlar,
+    /// Tek bilgisayarda N kişilik odayı simüle eder ve ses gecikmesini ölçer.
+    SesOzTest {
+        /// Kişi sayısı (9 ve üstü host üzerinden dağıtımı dener)
+        #[arg(long, default_value_t = 3)]
+        kisi: usize,
+    },
+    /// Faz 1 testi: DHT buluşma + bağlantı + yanlış şifre reddi.
     OzTest,
 }
 
@@ -52,133 +63,279 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Komut::Katil { ad, sifre, takma_ad, host_olamam } => {
-            katil(&ad, &sifre, &takma_ad, !host_olamam).await
+            katil(KatilmaAyari { ad, sifre, takma_ad, host_olabilir: !host_olamam, ses_aygitlari: true })
+                .await
         }
+        Komut::Cihazlar => cihazlar().await,
+        Komut::SesOzTest { kisi } => ses_oz_test(kisi).await,
         Komut::OzTest => oz_test().await,
     }
 }
 
-async fn hazirla(ad: &str, sifre: &str, takma_ad: &str) -> Result<(Dugum, Bulusma)> {
+async fn katil(ayar: KatilmaAyari) -> Result<()> {
+    println!("Odaya katılınıyor (anahtar türetme + DHT birkaç saniye sürer)...");
     let t = Instant::now();
-    let oda = OdaAnahtari::turet(ad, sifre)?;
-    println!("Oda anahtarı türetildi ({} ms): {oda:?}", t.elapsed().as_millis());
-
-    let dugum = Dugum::baslat(oda.clone(), takma_ad).await?;
-    println!("Düğüm kimliği: {}", dugum.id());
-    let t = Instant::now();
-    dugum.hazir().await;
-    println!("İnternete hazır ({} ms)", t.elapsed().as_millis());
-
-    let bulusma = Bulusma::yeni(oda)?;
-    Ok((dugum, bulusma))
-}
-
-async fn katil(ad: &str, sifre: &str, takma_ad: &str, host_olabilir: bool) -> Result<()> {
-    let (dugum, bulusma) = hazirla(ad, sifre, takma_ad).await?;
-
-    loop {
-        let t = Instant::now();
-        let kayit = bulusma.host_oku().await?;
-        println!("DHT okundu ({} ms): {kayit:?}", t.elapsed().as_millis());
-
-        if let Some(k) = kayit.filter(|k| k.taze_mi() && k.host != dugum.id()) {
-            println!("Host bulundu ({} sn önce yazılmış), bağlanılıyor...", k.yas().as_secs());
-            match uye_ol(&dugum, k.host).await {
-                Ok(()) => return Ok(()),
-                Err(e) => println!("Host'a bağlanılamadı: {e:#}"),
-            }
-        }
-
-        if host_olabilir {
-            return host_ol(&dugum, &bulusma).await;
-        }
-        println!("Odada host yok ve sen host olamıyorsun; 5 sn sonra tekrar bakılacak...");
-        tokio::time::sleep(Duration::from_secs(5)).await;
-    }
-}
-
-async fn uye_ol(dugum: &Dugum, host: iroh::EndpointId) -> Result<()> {
-    let t = Instant::now();
-    let mut e = dugum.baglan(host).await?;
+    let oda = OdaOturumu::katil(ayar).await?;
     println!(
-        "Bağlandı ve doğrulandı: host = {} ({} ms)",
-        e.karsi_ad,
-        t.elapsed().as_millis()
+        "{} ({} ms). Mikrofon: {} | Hoparlör: {}",
+        if oda.host_mu() { "HOST oldun" } else { "Odaya katıldın" },
+        t.elapsed().as_millis(),
+        oda.mikrofon_adi.as_deref().unwrap_or("-"),
+        oda.hoparlor_adi.as_deref().unwrap_or("-"),
     );
+    yardim();
 
-    // İlk saniyelerde bağlantı aktarıcı üzerinden başlar, NAT delinince doğrudan yola geçer.
-    for i in 1..=20 {
-        let rtt = e.ping().await?;
-        println!(
-            "ping {i:>2}: {:>6.1} ms | {}",
-            rtt.as_secs_f64() * 1000.0,
-            e.yol_bilgisi()
-        );
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    e.baglanti.close(0u32.into(), b"gorusuruz");
-    dugum.kapat().await;
-    Ok(())
-}
-
-async fn host_ol(dugum: &Dugum, bulusma: &Bulusma) -> Result<()> {
-    let t = Instant::now();
-    bulusma.host_yaz(dugum.id()).await?;
-    println!(
-        "HOST oldun. Kayıt DHT'ye yazıldı ({} ms). Bağlantı bekleniyor (Ctrl+C ile çık)...",
-        t.elapsed().as_millis()
-    );
-
-    // Kaydı düzenli yenile ki diğerleri host'un hâlâ burada olduğunu bilsin.
-    let yenileyen = {
-        let id = dugum.id();
-        let bulusma_oda = dugum.oda().clone();
-        tokio::spawn(async move {
-            let b = match Bulusma::yeni(bulusma_oda) {
-                Ok(b) => b,
-                Err(e) => return eprintln!("yenileyici başlatılamadı: {e:#}"),
-            };
-            let mut aralik = tokio::time::interval(YENILEME_ARALIGI);
-            aralik.tick().await;
-            loop {
-                aralik.tick().await;
-                if let Err(e) = b.host_yaz(id).await {
-                    eprintln!("Host kaydı yenilenemedi: {e:#}");
-                }
-            }
-        })
-    };
-
+    let mut olaylar = oda.olaylar();
+    let mut satirlar = BufReader::new(tokio::io::stdin()).lines();
     loop {
         tokio::select! {
-            gelen = dugum.kabul_et() => match gelen {
-                None => break,
-                Some(Ok(mut e)) => {
-                    println!("+ {} katıldı ({})", e.karsi_ad, e.karsi_id().fmt_short());
-                    tokio::spawn(async move {
-                        let _ = e.yankila().await;
-                        println!("- {} ayrıldı", e.karsi_ad);
-                    });
-                }
-                Some(Err(e)) => println!("! Reddedilen bağlantı: {e:#}"),
+            o = olaylar.recv() => match o {
+                Ok(OdaOlayi::Katildi(ad)) => println!("+ {ad} katıldı"),
+                Ok(OdaOlayi::Ayrildi(ad)) => println!("- {ad} ayrıldı"),
+                Ok(OdaOlayi::HostAyrildi) => println!("! Host ayrıldı (otomatik host devri Faz 4'te gelecek)"),
+                Ok(OdaOlayi::Bilgi(m)) => println!("· {m}"),
+                Err(_) => {}
             },
+            satir = satirlar.next_line() => {
+                let Some(satir) = satir? else { break };
+                if !komut_isle(&oda, satir.trim()) {
+                    break;
+                }
+            }
             _ = tokio::signal::ctrl_c() => break,
         }
     }
-    yenileyen.abort();
-    dugum.kapat().await;
+    println!("Ayrılınıyor...");
+    oda.ayril().await;
     Ok(())
 }
 
-/// Aynı bilgisayarda: A host olur ve DHT'ye yazar, B DHT'den okuyup A'ya bağlanır.
-/// Ayrıca yanlış şifreli C'nin reddedildiğini kontrol eder.
+fn yardim() {
+    println!(
+        "Komutlar: liste | ses <ad> <0-500> | mik (mikrofonu aç/kapat) | sagir (sesi aç/kapat) | cik"
+    );
+}
+
+fn komut_isle(oda: &OdaOturumu, satir: &str) -> bool {
+    let parca: Vec<&str> = satir.split_whitespace().collect();
+    match parca.as_slice() {
+        [] => {}
+        ["liste"] | ["l"] => print!("{}", oturum::ozet(oda)),
+        ["ses", ad, yuzde] => match yuzde.parse::<u16>() {
+            Ok(y) if y <= 500 => match oda.uyeler().into_iter().find(|u| u.ad.eq_ignore_ascii_case(ad)) {
+                Some(u) => {
+                    oda.ses_ayarla(&u.id, y);
+                    println!("{} sesi %{y}", u.ad);
+                }
+                None => println!("'{ad}' adında biri yok"),
+            },
+            _ => println!("ses 0 ile 500 arasında olmalı"),
+        },
+        ["mik"] => {
+            let kapali = !oda.motor().mikrofon_kapali_mi();
+            oda.mikrofon_kapat(kapali);
+            println!("Mikrofon {}", if kapali { "KAPALI" } else { "açık" });
+        }
+        ["sagir"] => {
+            let s = !oda.motor().sagir_mi();
+            oda.sagir_yap(s);
+            println!("Ses {}", if s { "KAPALI (sağır)" } else { "açık" });
+        }
+        ["cik"] | ["q"] => return false,
+        _ => yardim(),
+    }
+    true
+}
+
+async fn cihazlar() -> Result<()> {
+    let id = iroh::SecretKey::generate().public();
+    let motor = SesMotoru::yeni(&id)?;
+    let a = aygit::baslat(motor.clone())?;
+    println!("Mikrofon: {}\nHoparlör: {}", a.mikrofon_adi, a.hoparlor_adi);
+    println!("5 sn boyunca konuş, seviye gösterilecek:");
+    for _ in 0..25 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let s = motor.mikrofon_seviyesi();
+        let db = 20.0 * s.max(1e-6).log10();
+        let cubuk = "#".repeat(((db + 60.0).max(0.0) / 2.0) as usize);
+        println!("{db:>6.1} dBFS |{cubuk}");
+    }
+    Ok(())
+}
+
+/// N kişilik oda: hepsi aynı süreçte, ses cihazı yerine sentetik bip ile.
+/// 1. kişi bip çalar, diğerlerinde bip başlangıcının ne kadar gecikmeyle duyulduğu ölçülür.
+async fn ses_oz_test(kisi: usize) -> Result<()> {
+    if kisi < 2 {
+        bail!("en az 2 kişi gerekli");
+    }
+    let ad = format!("ses-test-{}", &sifre_uret()[..8]);
+    let sifre = sifre_uret();
+    let ayar = |i: usize| KatilmaAyari {
+        ad: ad.clone(),
+        sifre: sifre.clone(),
+        takma_ad: format!("K{i}"),
+        host_olabilir: i == 0,
+        ses_aygitlari: false,
+    };
+
+    println!("== {kisi} kişilik oda kuruluyor: {ad}");
+    let t = Instant::now();
+    let host = OdaOturumu::katil(ayar(0)).await?;
+    println!("K0 host oldu ({} ms)", t.elapsed().as_millis());
+
+    let t = Instant::now();
+    let mut uyeler = Vec::new();
+    let mut bekleyen = Vec::new();
+    for i in 1..kisi {
+        bekleyen.push(tokio::spawn(OdaOturumu::katil(ayar(i))));
+    }
+    for b in bekleyen {
+        uyeler.push(b.await??);
+    }
+    println!("{} üye katıldı ({} ms)", kisi - 1, t.elapsed().as_millis());
+
+    // Liste dağılsın ve doğrudan bağlantılar kurulsun.
+    let beklenen_dagitim = if kisi <= oturum::DOGRUDAN_SINIR { Dagitim::Dogrudan } else { Dagitim::HostUzerinden };
+    let t = Instant::now();
+    loop {
+        let tamam = uyeler.iter().all(|u| {
+            u.uyeler().len() == kisi
+                && u.dagitim() == beklenen_dagitim
+                && (beklenen_dagitim == Dagitim::HostUzerinden
+                    || u.uyeler().iter().filter(|x| !x.ben).all(|x| !x.yol.is_empty()))
+        });
+        if tamam {
+            break;
+        }
+        if t.elapsed() > Duration::from_secs(30) {
+            for u in &uyeler {
+                print!("{}", oturum::ozet(u));
+            }
+            bail!("30 sn içinde herkes birbirine bağlanamadı");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    println!("Herkes hazır ({} ms). Dağıtım: {:?}", t.elapsed().as_millis(), beklenen_dagitim);
+    print!("{}", oturum::ozet(&uyeler[0]));
+
+    // Konuşan: K1 (üye). Dinleyenler: host dahil herkes.
+    let konusan = uyeler[0].motor().clone();
+    let mut dinleyenler: Vec<(String, SesMotoru)> = vec![("K0 (host)".into(), host.motor().clone())];
+    for (i, u) in uyeler.iter().enumerate().skip(1) {
+        dinleyenler.push((format!("K{}", i + 1), u.motor().clone()));
+    }
+
+    // Kazanç testi için: son dinleyende K1'in sesi %300.
+    let k1_id = uyeler[0].ben();
+    let son = &uyeler[uyeler.len() - 1];
+    if uyeler.len() > 1 {
+        son.ses_ayarla(&k1_id, 300);
+    }
+
+    // 10 ms saat: her tikte konuşana 480 örnek ver, dinleyenlerden 480 örnek çek.
+    const BIP_CERCEVE: u64 = 5; // 50 ms bip
+    const DONGU: u64 = 40; // her 400 ms'de bir bip
+    const TOPLAM_TIK: u64 = 600; // 6 sn
+    let mut bip_zamanlari: Vec<u64> = Vec::new();
+    let mut duyulma: Vec<Vec<u64>> = vec![Vec::new(); dinleyenler.len()];
+    let mut onceki_ses = vec![false; dinleyenler.len()];
+    let mut tepe = vec![0f32; dinleyenler.len()];
+    let mut cikti = [0f32; CERCEVE];
+    let mut aralik = tokio::time::interval(Duration::from_millis(10));
+    aralik.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
+
+    for tik in 0..TOPLAM_TIK {
+        aralik.tick().await;
+        let dongude = tik % DONGU;
+        let mut girdi = [0f32; CERCEVE];
+        if dongude < BIP_CERCEVE {
+            if dongude == 0 {
+                bip_zamanlari.push(tik);
+            }
+            for (n, s) in girdi.iter_mut().enumerate() {
+                let t = (tik * CERCEVE as u64 + n as u64) as f32 / 48_000.0;
+                *s = 0.25 * (2.0 * std::f32::consts::PI * 1000.0 * t).sin();
+            }
+        }
+        konusan.girdi_isle(&girdi);
+
+        for (i, (_, m)) in dinleyenler.iter().enumerate() {
+            m.cikti_doldur(&mut cikti);
+            let rms = (cikti.iter().map(|x| x * x).sum::<f32>() / CERCEVE as f32).sqrt();
+            let ses_var = rms > 0.03;
+            if ses_var && !onceki_ses[i] {
+                duyulma[i].push(tik);
+            }
+            onceki_ses[i] = ses_var;
+            if tik > 100 {
+                tepe[i] = tepe[i].max(rms);
+            }
+        }
+    }
+
+    println!("\n== Sonuçlar (gönderen K1, {} bip). Gecikme = ağ + jitter tamponu (cihaz tamponları hariç)", bip_zamanlari.len());
+    let mut basarili = true;
+    for (i, (ad, _)) in dinleyenler.iter().enumerate() {
+        // Her bip için ondan sonraki ilk duyulmayı eşleştir.
+        let mut gecikmeler = Vec::new();
+        for &b in &bip_zamanlari {
+            if let Some(&d) = duyulma[i].iter().find(|&&d| d >= b && d < b + DONGU) {
+                gecikmeler.push((d - b) * 10);
+            }
+        }
+        // İlk bip bağlantı ısınmasıdır; istatistikten çıkar.
+        let olcum: Vec<u64> = gecikmeler.iter().skip(1).copied().collect();
+        if olcum.is_empty() {
+            println!("{ad}: HİÇ DUYULMADI");
+            basarili = false;
+            continue;
+        }
+        let ort = olcum.iter().sum::<u64>() as f64 / olcum.len() as f64;
+        let maks = olcum.iter().max().copied().unwrap_or(0);
+        println!(
+            "{ad}: {}/{} bip duyuldu | ortalama {ort:.0} ms, en kötü {maks} ms | tepe seviye {:.2}",
+            gecikmeler.len(),
+            bip_zamanlari.len(),
+            tepe[i]
+        );
+        if gecikmeler.len() + 1 < bip_zamanlari.len() {
+            basarili = false;
+        }
+    }
+    if dinleyenler.len() >= 2 {
+        let normal = tepe[0];
+        let yuksek = tepe[dinleyenler.len() - 1];
+        println!(
+            "Kazanç testi: %100 dinleyen tepe {normal:.2}, %300 dinleyen tepe {yuksek:.2} (oran {:.1}x, sınırlayıcı 1.0'da keser)",
+            yuksek / normal.max(1e-6)
+        );
+        if yuksek <= normal * 1.5 {
+            println!("! %300 kazanç beklenen etkiyi göstermedi");
+            basarili = false;
+        }
+    }
+
+    for u in uyeler {
+        u.ayril().await;
+    }
+    host.ayril().await;
+    if !basarili {
+        bail!("ses öz testi BAŞARISIZ");
+    }
+    println!("\n== SES ÖZ TESTİ BAŞARILI");
+    Ok(())
+}
+
+/// Faz 1 testi (aynı bilgisayarda): A host olur ve DHT'ye yazar, B okuyup bağlanır, yanlış şifreli C reddedilir.
 async fn oz_test() -> Result<()> {
     let ad = format!("oz-test-{}", &sifre_uret()[..8]);
     let sifre = sifre_uret();
     println!("== Oda: {ad}");
 
-    println!("\n== A (host) hazırlanıyor");
-    let (a, a_bulusma) = hazirla(&ad, &sifre, "A").await?;
+    let a = Dugum::baslat(OdaAnahtari::turet(&ad, &sifre)?, "A").await?;
+    a.hazir().await;
+    let a_bulusma = Bulusma::yeni(a.oda().clone())?;
     let t = Instant::now();
     a_bulusma.host_yaz(a.id()).await?;
     println!("A host kaydını yazdı ({} ms)", t.elapsed().as_millis());
@@ -186,43 +343,38 @@ async fn oz_test() -> Result<()> {
     let a_kabul = {
         let a = a.clone();
         tokio::spawn(async move {
-            while let Some(gelen) = a.kabul_et().await {
-                match gelen {
-                    Ok(mut e) => {
-                        println!("[A] + {} katıldı", e.karsi_ad);
-                        tokio::spawn(async move { let _ = e.yankila().await; });
+            while let Some(gelen) = a.sonraki_gelen().await {
+                let a = a.clone();
+                tokio::spawn(async move {
+                    match a.gelen_dogrula(gelen).await {
+                        Ok(e) => {
+                            println!("[A] + {} katıldı", e.karsi_ad);
+                            e.baglanti.closed().await;
+                        }
+                        Err(e) => println!("[A] ! reddedildi: {e:#}"),
                     }
-                    Err(e) => println!("[A] ! reddedildi: {e:#}"),
-                }
+                });
             }
         })
     };
 
-    println!("\n== B (doğru şifre) hazırlanıyor");
-    let (b, b_bulusma) = hazirla(&ad, &sifre, "B").await?;
+    let b = Dugum::baslat(OdaAnahtari::turet(&ad, &sifre)?, "B").await?;
+    b.hazir().await;
     let t = Instant::now();
-    let kayit = b_bulusma
+    let kayit = Bulusma::yeni(b.oda().clone())?
         .host_oku()
         .await?
         .context("B, DHT'de host kaydını bulamadı")?;
-    println!("B DHT'den okudu ({} ms): host = {}", t.elapsed().as_millis(), kayit.host.fmt_short());
+    println!("B DHT'den okudu ({} ms)", t.elapsed().as_millis());
     anyhow::ensure!(kayit.host == a.id(), "DHT'deki host A değil");
+    let e = b.baglan(kayit.host).await?;
+    println!("B, A'ya bağlandı: {}", e.yol_bilgisi());
 
-    let t = Instant::now();
-    let mut e = b.baglan(kayit.host).await?;
-    println!("B, A'ya bağlandı ({} ms), karşı ad: {}", t.elapsed().as_millis(), e.karsi_ad);
-    for i in 1..=5 {
-        let rtt = e.ping().await?;
-        println!("ping {i}: {:.2} ms | {}", rtt.as_secs_f64() * 1000.0, e.yol_bilgisi());
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-
-    println!("\n== C (yanlış şifre) A'ya doğrudan bağlanmayı deniyor");
     let c = Dugum::baslat(OdaAnahtari::turet(&ad, &sifre_uret())?, "C").await?;
     c.hazir().await;
     match c.baglan(a.id()).await {
-        Ok(_) => anyhow::bail!("HATA: yanlış şifreli C kabul edildi!"),
-        Err(err) => println!("Beklendiği gibi reddedildi: {err:#}"),
+        Ok(_) => bail!("HATA: yanlış şifreli C kabul edildi!"),
+        Err(err) => println!("C beklendiği gibi reddedildi: {err:#}"),
     }
 
     e.baglanti.close(0u32.into(), b"bitti");
@@ -230,6 +382,6 @@ async fn oz_test() -> Result<()> {
     c.kapat().await;
     a.kapat().await;
     a_kabul.abort();
-    println!("\n== ÖZ TEST BAŞARILI");
+    println!("== ÖZ TEST BAŞARILI");
     Ok(())
 }

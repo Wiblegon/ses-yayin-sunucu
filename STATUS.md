@@ -24,23 +24,41 @@ sesli oda + ekran paylaşımı uygulaması. Sunucuya katılım: isim + 32 karakt
   - `oda.rs`: ad+şifre → buluşma anahtarı + doğrulama anahtarı (Argon2id 64 MiB), şifre üretici
   - `bulusma.rs`: DHT'ye "host=<id>" kaydı yaz/oku, 60 sn yenileme, 150 sn sonra eskimiş sayılır
   - `ag.rs`: iroh düğümü, bağlanınca TLS oturumuna bağlı şifre kanıtı (yanlış şifre → kod 1 ile red), ping, yol bilgisi
+  - `ses/`: kodek (Opus RESTRICTED_LOWDELAY, 64 kbps, 10 ms çerçeve), uyarlamalı jitter tamponu,
+    motor (kodlama mikrofon geri çağrısında, çözme+karıştırma hoparlör geri çağrısında, sessizlikte gönderim yok,
+    kişi başı kazanç %0-500 + yumuşak sınırlayıcı), aygit (cpal/WASAPI, mono'ya indirme, 48 kHz'e yeniden örnekleme)
+  - `oturum.rs`: odaya katıl/host ol, üye listesi (JSON kontrol mesajları), ≤8 kişide üyeler arası doğrudan
+    bağlantı, 9+ kişide host üzerinden iletim, sahte kaynaklı ses paketi reddi, host ping
 - `crates/test-cli` — deneme aracı
+- Not: libopus derlemesi için `.cargo/config.toml` içinde VS Build Tools'un CMake yolu tanımlı.
 
 ## Faz 1 durumu: TAMAM (tek bilgisayarda doğrulandı, 2026-12-10)
 Öz test sonucu: anahtar türetme ~1.5 sn (debug), DHT yazma ~5 sn, DHT okuma ~3 sn,
 doğrudan P2P bağlantı, yerel ping ~0.8 ms, yanlış şifre reddedildi.
 **İki farklı bilgisayar/ev arasında henüz denenmedi.**
 
-Kullanım:
+## Faz 2 durumu: TAMAM (tek bilgisayarda simülasyonla doğrulandı, 2026-12-10)
+- `ses-oz-test --kisi 3/4/10`: tüm bipler duyuldu, ağ+jitter gecikmesi ~20 ms (aynı makine),
+  %300 kazanç tam 3x; 10 kişide host üzerinden dağıtım çalıştı.
+- `cihazlar`: mikrofon (AMD Microphone Array) ve hoparlör (Realtek) açıldı, ama mikrofondan
+  ~-120 dBFS (tam sessizlik) geldi → Windows mikrofon gizlilik izni / sessize alma kontrol edilmeli.
+- **Gerçek mikrofonla ve iki ayrı bilgisayar arasında henüz denenmedi.**
+- Yankı giderme ve gürültü bastırma yok → şimdilik kulaklık önerilir.
+
+Kullanım (release önerilir):
 ```
-cargo run -p test-cli -- sifre
-cargo run -p test-cli -- katil --ad "oda adi" --sifre <32 karakter> --takma-ad Arda
-cargo run -p test-cli -- oz-test
+cargo run --release -p test-cli -- sifre
+cargo run --release -p test-cli -- katil --ad "oda adi" --sifre <32 karakter> --takma-ad Arda
+   (komutlar: liste | ses <ad> <0-500> | mik | sagir | cik)
+cargo run --release -p test-cli -- cihazlar
+cargo run --release -p test-cli -- ses-oz-test --kisi 3
+cargo run --release -p test-cli -- oz-test
 ```
 
 ## Sıradaki adım
-1. İki ayrı internetteki bilgisayar arasında `katil` testi (ping ve doğrudan/relay yolu).
-2. Faz 2: sesli oda (cpal + Opus 10 ms, QUIC datagram, jitter tamponu, kişi başı %0-500 ses).
+1. Kullanıcı: `cihazlar` ile mikrofonu doğrula; iki bilgisayar arasında `katil` ile sesli dene.
+2. Faz 3: Slint arayüzü (Discord benzeri oda ekranı, sağ tık → ses %0-500 kaydırıcı).
+3. Faz 4: host devri + aynı anda iki host yarışı.
 
 ## Bilinen eksikler / sonra
 - Aynı anda iki kişi host olursa yarış durumu (Faz 4'te çözülecek).

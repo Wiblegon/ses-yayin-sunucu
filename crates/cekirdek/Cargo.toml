@@ -9,8 +9,13 @@ description = "Oda anahtari, bulusma (DHT) ve P2P baglanti katmani"
 anyhow = "1.0.105"
 argon2 = "0.6.0"
 blake3 = "1.8.9"
+bytes = "1.12.2"
+cpal = "0.18.2"
 iroh = "1.6.0"
+opus = "0.4.0"
 pkarr = "9.0.0"
 rand = "0.10.5"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 tokio = { version = "1.54.1", features = ["full"] }
 tracing = "0.1.44"
