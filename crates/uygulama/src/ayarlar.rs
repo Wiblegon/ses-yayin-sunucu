@@ -1,4 +1,5 @@
-//! Kalıcı ayarlar: `%APPDATA%\ses-yayin\ayarlar.json` + `kimlik.bin`.
+//! Kalıcı ayarlar: `ayarlar.json` + `kimlik.bin`.
+//! Kurulu uygulamada `C:\Program Files\OpenSpeak\veri` (her şey tek klasörde), aksi halde `%APPDATA%\OpenSpeak`.
 //!
 //! - Oda şifresi ve kimlik (gizli anahtar) Windows DPAPI ile bu kullanıcı hesabına bağlı şifrelenir:
 //!   dosya başka bir bilgisayara/hesaba kopyalanırsa açılamaz.
@@ -82,9 +83,11 @@ impl Depo {
     pub fn ac() -> Self {
         let klasor = std::env::var_os("SES_YAYIN_AYAR_KLASORU")
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("ses-yayin")))
-            .unwrap_or_else(|| std::env::temp_dir().join("ses-yayin"));
+            .or_else(uygulama_veri_klasoru)
+            .or_else(|| std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("OpenSpeak")))
+            .unwrap_or_else(|| std::env::temp_dir().join("OpenSpeak"));
         let _ = std::fs::create_dir_all(&klasor);
+        eski_ayarlari_tasi(&klasor);
         let kilit = kilit_al(&klasor.join("kilit"));
         let yol = klasor.join("ayarlar.json");
         let ayarlar = match std::fs::read(&yol) {
@@ -118,6 +121,36 @@ impl Depo {
         }
         if let Ok(json) = serde_json::to_vec_pretty(&self.ayarlar) {
             let _ = guvenli_yaz(&self.klasor.join("ayarlar.json"), &json);
+        }
+    }
+}
+
+/// Kurulu uygulamada her şey tek klasörde: `<kurulum>\veri`. Kurulum programı bu klasörü
+/// oluşturup kullanıcılara yazma izni verir. Klasör yoksa ya da yazılamıyorsa `None`
+/// (geliştirme sırasında `target\release` altından çalışırken %APPDATA% kullanılır).
+fn uygulama_veri_klasoru() -> Option<PathBuf> {
+    let veri = std::env::current_exe().ok()?.parent()?.join("veri");
+    if !veri.is_dir() {
+        return None;
+    }
+    let deneme = veri.join(".yazma-denemesi");
+    std::fs::write(&deneme, b"").ok()?;
+    let _ = std::fs::remove_file(deneme);
+    Some(veri)
+}
+
+/// Eski sürümün (%APPDATA%\ses-yayin) ayarlarını yeni yere bir kez kopyalar.
+fn eski_ayarlari_tasi(yeni: &Path) {
+    if yeni.join("ayarlar.json").exists() {
+        return;
+    }
+    let Some(eski) = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("ses-yayin")) else { return };
+    if eski == yeni {
+        return;
+    }
+    for ad in ["ayarlar.json", "kimlik.bin"] {
+        if eski.join(ad).exists() && !yeni.join(ad).exists() {
+            let _ = std::fs::copy(eski.join(ad), yeni.join(ad));
         }
     }
 }

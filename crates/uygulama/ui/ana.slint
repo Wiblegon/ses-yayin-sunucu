@@ -1,4 +1,4 @@
-// Ses Yayın — ana pencere.
+// OpenSpeak — ana pencere.
 // Sayfalar: 0 = giriş, 1 = bağlanıyor, 2 = oda.
 
 import { Button, LineEdit, CheckBox, Slider, ScrollView, ComboBox } from "std-widgets.slint";
@@ -1017,7 +1017,8 @@ component OdaSayfasi inherits Rectangle {
 }
 
 export component AnaPencere inherits Window {
-    title: "Ses Yayın";
+    title: "OpenSpeak";
+    icon: @image-url("../simge/openspeak.png");
     preferred-width: 1100px;
     preferred-height: 700px;
     min-width: 760px;

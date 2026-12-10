@@ -34,7 +34,7 @@ sesli oda + ekran paylaşımı uygulaması. Sunucuya katılım: isim + 32 karakt
   - `dosya.rs`: dosya aktarımı (onay, BLAKE3 doğrulama, kaldığı yerden devam, güvenli ad) (Faz 6)
 - `crates/goruntu` — ekran yakalama, GPU ölçekleme, H.264 kodlama/çözme (Faz 5)
 - `crates/test-cli` — deneme aracı
-- `crates/uygulama` — masaüstü uygulaması (`ses-yayin.exe`), Slint yazılım çizici
+- `crates/uygulama` — masaüstü uygulaması (`OpenSpeak.exe`), Slint yazılım çizici
   - `ui/ana.slint`: giriş ekranı, Discord benzeri oda (sol üye listesi, kutucuklar, konuşma halkası,
     davet 🔗, alt panel mik/sağır/ayrıl), sağ tık → ses %0-500 kaydırıcı
   - `src/main.rs`: tokio (2 iş parçacığı) + 120 ms'de bir durum okuma, sadece değişen satır güncellenir
@@ -72,7 +72,7 @@ cargo run --release -p test-cli -- oz-test
 - **Doğrulanmadı:** sağ tık ses menüsü ve mik/sağır düğmeleri gözle denenmedi (fareyle test edilmeli).
 - (Kişi başı ses ve son girilen bilgiler artık kalıcı: bkz. Kalıcı ayarlar.)
 
-Çalıştırma: `cargo run --release -p uygulama` (exe: `target\release\ses-yayin.exe`)
+Çalıştırma: `cargo run --release -p uygulama` (exe: `target\release\OpenSpeak.exe`)
 
 ## Faz 4 durumu: TAMAM (2026-12-10)
 - QUIC boşta zaman aşımı 5 sn, canlılık paketi 1 sn → kopan taraf ~5 sn'de fark edilir.
@@ -176,8 +176,23 @@ Uygulama test kancaları: `SES_YAYIN_OTOMATIK_YAYIN=1` (odaya girince 1. ekranı
 - Test: `cargo run --release -p test-cli -- ses-islem-test --uzak uzak.wav --yakin yakin.wav --cikis klasor`
   (48 kHz 16 bit mono WAV; her ayarın çıktısı dinlemek için WAV olarak yazılır).
 
-## Sıradaki adım
-1. Kullanıcı: Windows mikrofon iznini aç; uygulamayı fareyle dene (sağ tık menüsü, mik/sağır, host kutusu,
+## Dağıtım: OpenSpeak kurulum dosyası (2026-12-10)
+- Uygulamanın adı **OpenSpeak** (exe: `OpenSpeak.exe`, pencere başlığı, simge `crates/uygulama/simge`,
+  simge üretici `kurulum/simge-uret.ps1`). Ağ protokolü adları (ALPN, DHT kaydı) uyumluluk için değişmedi.
+- **Her zaman kurulum dosyasıyla dağıtılır:** `powershell -ExecutionPolicy Bypass -File kurulum\derle.ps1 -Yayinla`
+  → `dagitim\OpenSpeak-Kurulum.exe` (~12 MB) üretir ve GitHub Release `v<sürüm>` olarak yükler.
+  Sürüm: `Cargo.toml` → `[workspace.package] version`. Kurulum aracı: Inno Setup 6 (winget, kullanıcı kapsamı).
+- Kurulum: `C:\Program Files\OpenSpeak` (yönetici izni ister), her şey tek klasörde:
+  `OpenSpeak.exe`, `unins000.exe/.dat`, `veri\` (ayarlar + kimlik; kurulum kullanıcılara yazma izni verir).
+  Başlat menüsü + isteğe bağlı masaüstü kısayolu, güvenlik duvarı izni (gelen bağlantı), Türkçe sihirbaz.
+  Kaldırınca klasör, `veri` ve güvenlik duvarı kuralı silinir. Gelen dosyalar varsayılan `İndirilenler\OpenSpeak`.
+- exe Visual C++ çalışma kitaplığını içinde taşır (`crt-static`), ek DLL/Redist gerekmez.
+- exe imzasız: ilk açılışta SmartScreen "Ek bilgi → Yine de çalıştır" ister (README'de anlatıldı).
+- Doğrulandı: sessiz kurulum (yönetici olmadan test klasörüne), kurulu exe açıldı, ayarlar `veri\` içine yazıldı
+  (%APPDATA%'ya hiçbir şey yazılmadı), sessiz kaldırma her şeyi sildi. **Program Files'a yönetici kurulumu ve
+  güvenlik duvarı kuralı elle denenmedi** (UAC onayı gerekiyor).
+
+## Sıradaki adım1. Kullanıcı: Windows mikrofon iznini aç; uygulamayı fareyle dene (sağ tık menüsü, mik/sağır, host kutusu,
    ekran paylaşımı, dosya gönder/kabul, klasör değiştir, mikrofon ayarları); iki bilgisayar arasında dene.
 2. Sonraki iş seçenekleri: mikrofon/hoparlör seçimi, bas-konuş, yayına sistem sesi, sanal LAN (oyun), yazılı sohbet, Linux.
 

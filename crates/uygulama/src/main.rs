@@ -21,7 +21,7 @@ slint::include_modules!();
 mod ayarlar;
 type DepoYuvasi = Rc<RefCell<ayarlar::Depo>>;
 
-/// Gelen dosya klasörü: test değişkeni > kayıtlı seçim > İndirilenler\Ses Yayin.
+/// Gelen dosya klasörü: test değişkeni > kayıtlı seçim > İndirilenler\OpenSpeak.
 fn etkin_klasor(depo: &ayarlar::Depo) -> std::path::PathBuf {
     std::env::var_os("SES_YAYIN_DOSYA_KLASORU")
         .map(std::path::PathBuf::from)
@@ -71,7 +71,7 @@ fn main() -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
-        .thread_name("ses-yayin-ag")
+        .thread_name("openspeak-ag")
         .build()?;
 
     let ui = AnaPencere::new()?;

@@ -138,14 +138,14 @@ pub struct KatilmaAyari {
     pub kimlik: Option<[u8; 32]>,
 }
 
-/// Varsayılan indirme klasörü: `<kullanıcı>\Downloads\Ses Yayin`.
+/// Varsayılan indirme klasörü: `<kullanıcı>\Downloads\OpenSpeak`.
 pub fn varsayilan_dosya_klasoru() -> PathBuf {
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
         .join("Downloads")
-        .join("Ses Yayin")
+        .join("OpenSpeak")
 }
 
 struct Baglanti {
