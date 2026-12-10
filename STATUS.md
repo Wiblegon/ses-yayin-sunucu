@@ -69,7 +69,7 @@ cargo run --release -p test-cli -- oz-test
 - Ölçüm (sürüm derlemesi, odada, 2 kişi): RAM ~46 MB (özel bellek 14 MB), boşta CPU ~%0,05.
   OpenGL çiziciyle giriş ekranı 76 MB idi → yazılım çiziciye geçildi.
 - **Doğrulanmadı:** sağ tık ses menüsü ve mik/sağır düğmeleri gözle denenmedi (fareyle test edilmeli).
-- Eksik: kişi başı ses ayarı ve son girilen ad/takma ad kalıcı kaydedilmiyor.
+- (Kişi başı ses ve son girilen bilgiler artık kalıcı: bkz. Kalıcı ayarlar.)
 
 Çalıştırma: `cargo run --release -p uygulama` (exe: `target\release\ses-yayin.exe`)
 
