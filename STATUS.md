@@ -30,6 +30,7 @@ sesli oda + ekran paylaşımı uygulaması. Sunucuya katılım: isim + 32 karakt
   - `oturum.rs`: odaya katıl/host ol, üye listesi (JSON kontrol mesajları), ≤8 kişide üyeler arası doğrudan
     bağlantı, 9+ kişide host üzerinden iletim, sahte kaynaklı ses paketi reddi, host ping
   - `yayin.rs`: ekran yayını aktarımı (yayıncı → izleyiciler, akış denetimi)
+  - `dosya.rs`: dosya aktarımı (onay, BLAKE3 doğrulama, kaldığı yerden devam, güvenli ad) (Faz 6)
 - `crates/goruntu` — ekran yakalama, GPU ölçekleme, H.264 kodlama/çözme (Faz 5)
 - `crates/test-cli` — deneme aracı
 - `crates/uygulama` — masaüstü uygulaması (`ses-yayin.exe`), Slint yazılım çizici
@@ -117,9 +118,33 @@ cargo run --release -p test-cli -- yayin-test --coz 2K --fps 60 --izleyici 2
 Uygulama test kancaları: `SES_YAYIN_OTOMATIK_YAYIN=1` (odaya girince 1. ekranı paylaşır, `panel` = sadece panel),
 `SES_YAYIN_OTOMATIK_IZLE=1` (yayın açan biri olunca izler).
 
+## Faz 6 durumu: TAMAM (tek bilgisayarda doğrulandı, 2026-12-10)
+- `cekirdek/src/dosya.rs`: kişiden kişiye doğrudan QUIC akışı, boyut sınırı yok.
+  - Dosya alımı **varsayılan kapalı**; kapalıyken teklifler otomatik reddedilir ve gönderen tarafta "Dosya gönder" pasif olur
+    (alım durumu üye listesinde `dosya_alir` olarak herkese duyurulur).
+  - Açıkken de her dosya için alıcı onayı (10 dk içinde karar yoksa red). Bir kişiden en çok 5 bekleyen teklif.
+  - Güvenlik: dosya adı temizlenir (klasör kaçışı `..\`, yasak karakterler, CON/NUL gibi adlar), dosya asla açılmaz,
+    kaydedilen dosyaya "internetten indirildi" işareti (Zone.Identifier, ZoneId=3) eklenir → Windows açarken uyarır;
+    .exe/.bat/.ps1/.msi/.lnk vb. için onay satırında sarı uyarı.
+  - Bütünlük: gönderen BLAKE3 özetini (çok çekirdekli, bellek eşlemeli) önceden yollar, alıcı aynı özetle doğrular;
+    uyuşmazsa dosya silinir.
+  - Kaldığı yerden devam: yarım dosya `<klasör>\.yarim\<özet>.part` (gizli klasör). Aynı dosya tekrar gönderilince
+    sadece eksik kısım gider. Aynı adda dosya varsa "ad (1).uzantı".
+  - Varsayılan klasör: `İndirilenler\Ses Yayin`.
+- Arayüz: sol panelde "Dosya alımı" kutusu (kapalı başlar) + açıklama; sağ tık menüsünde "📄 Dosya gönder" (çoklu seçim);
+  sağ altta aktarım listesi (onay: Kabul et/Reddet, ilerleme çubuğu, hız, kalan süre, İptal, 📁 Göster, ×).
+- Ölçümler (aynı makine): 1 GB 2,2 sn (~456 MB/sn ≈ 3,8 Gbit/sn), 4 GB arayüzde ~9 sn; bayt bayt aynı;
+  red, kapalı alıcı, %40'ta iptal → %41'den devam testleri geçti. Gerçek hız iki kişi arasında internet yüklemesiyle sınırlı.
+- Test: `cargo run --release -p test-cli -- dosya-test --mb 1024`;
+  `katil ... --dosya-al` sonrası komutlar: `dosya`, `gonder <ad> <yol>`, `kabul/red/iptal <no>`, `aktarim`.
+- Uygulama test kancaları: `SES_YAYIN_DOSYA_ALIMI=1`, `SES_YAYIN_DOSYA_KLASORU=<klasör>`,
+  `SES_YAYIN_TEST_DOSYA=<dosya>` + `SES_YAYIN_OTOMATIK_GONDER=1`, `SES_YAYIN_OTOMATIK_KABUL=<sn>`.
+
 ## Sıradaki adım
-1. Kullanıcı: uygulamayı fareyle dene (sağ tık menüsü, mik/sağır, host kutusu, ekran paylaşımı); iki bilgisayar arasında dene.
-2. Faz 6: dosya paylaşımı (varsayılan kapalı, sınırsız boyut, alıcı onayı, BLAKE3 doğrulama, kaldığı yerden devam).
+1. Kullanıcı: uygulamayı fareyle dene (sağ tık menüsü, mik/sağır, host kutusu, ekran paylaşımı, dosya gönder/kabul);
+   iki bilgisayar arasında dene.
+2. Sonraki iş seçenekleri: kalıcı ayarlar (ad, takma ad, kişi sesleri, dosya klasörü), yankı giderme/gürültü bastırma,
+   yayına sistem sesi, sanal LAN (oyun), yazılı sohbet, Linux.
 
 ## Bilinen eksikler / sonra
 - Yayın: sesi (sistem sesi) henüz paylaşılmıyor; izleyici tarafı yazılım çözücü (4K'da ağır olabilir → ileride

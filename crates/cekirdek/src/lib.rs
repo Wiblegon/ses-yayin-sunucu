@@ -5,6 +5,7 @@ pub mod bulusma;
 pub mod oda;
 pub mod oturum;
 pub mod ses;
+pub mod dosya;
 pub mod yayin;
 
 pub use ag::{Dugum, Eslesme};

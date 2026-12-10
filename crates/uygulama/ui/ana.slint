@@ -15,6 +15,18 @@ export struct Uye {
     yol: string,
     yayinda: bool,
     yayin-bilgi: string,
+    dosya-alir: bool,
+}
+
+// Dosya aktarımı (asama: 0 onay bekliyor, 1 aktarılıyor, 2 tamam, 3 bitti ama başarısız).
+export struct Aktarim {
+    id: string,
+    gelen: bool,
+    baslik: string,
+    alt: string,
+    oran: float,
+    asama: int,
+    uyari: bool,
 }
 
 // Kırmızı "CANLI" rozeti.
@@ -92,10 +104,13 @@ component SimgeDugme inherits Rectangle {
 // Sağ tık menüsü: kişinin sesi %0-500.
 component SesMenusu inherits PopupWindow {
     in property <string> ad;
+    in property <bool> ben;
+    in property <bool> dosya-alir;
     in-out property <int> ses: 100;
     callback degisti(int);
+    callback dosya-gonder();
     width: 260px;
-    height: 132px;
+    height: ben ? 132px : (dosya-alir ? 172px : 190px);
     close-policy: close-on-click-outside;
     Rectangle {
         background: Renk.koyu;
@@ -130,6 +145,19 @@ component SesMenusu inherits PopupWindow {
                     root.ses = 100;
                     root.degisti(100);
                 }
+            }
+            if !root.ben: Button {
+                text: "📄 Dosya gönder";
+                enabled: root.dosya-alir;
+                clicked => {
+                    root.close();
+                    root.dosya-gonder();
+                }
+            }
+            if !root.ben && !root.dosya-alir: Text {
+                text: "Bu kişi dosya alımını kapatmış";
+                color: Renk.soluk;
+                font-size: 11px;
             }
         }
     }
@@ -446,6 +474,101 @@ component GirisSayfasi inherits Rectangle {
     }
 }
 
+// Küçük metin düğmesi (aktarım satırı).
+component KucukDugme inherits Rectangle {
+    in property <string> metin;
+    in property <color> renk: #4e5058;
+    callback tiklandi;
+    width: yazi.preferred-width + 16px;
+    height: 24px;
+    border-radius: 4px;
+    background: dokunma.has-hover ? renk.brighter(20%) : renk;
+    yazi := Text {
+        text: metin;
+        color: white;
+        font-size: 12px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    dokunma := TouchArea {
+        clicked => { root.tiklandi(); }
+    }
+}
+
+component AktarimSatiri inherits Rectangle {
+    in property <Aktarim> a;
+    callback kabul();
+    callback red();
+    callback iptal();
+    callback goster();
+    callback kaldir();
+    height: (a.uyari && a.asama == 0 ? 18px : 0px) + (a.asama <= 1 ? 58px : 50px);
+    border-radius: 6px;
+    background: Renk.kart;
+    HorizontalLayout {
+        padding: 8px;
+        spacing: 8px;
+        Text {
+            text: a.gelen ? "⬇" : "⬆";
+            color: a.asama == 3 ? Renk.kirmizi : (a.asama == 2 ? Renk.yesil : Renk.soluk);
+            font-size: 16px;
+            vertical-alignment: center;
+            width: 18px;
+        }
+        VerticalLayout {
+            spacing: 3px;
+            alignment: center;
+            Text { text: a.baslik; color: Renk.yazi; font-size: 13px; overflow: elide; }
+            Text { text: a.alt; color: a.asama == 3 ? #f0b232 : Renk.soluk; font-size: 11px; overflow: elide; }
+            if a.asama <= 1: Rectangle {
+                height: 4px;
+                border-radius: 2px;
+                background: Renk.koyu;
+                Rectangle {
+                    x: 0;
+                    width: parent.width * Math.clamp(a.oran, 0, 1);
+                    border-radius: 2px;
+                    background: Renk.vurgu;
+                }
+            }
+            if a.uyari && a.asama == 0: Text {
+                text: "⚠ Çalıştırılabilir dosya: güvendiğin biri değilse kabul etme";
+                color: #f0b232;
+                font-size: 11px;
+                overflow: elide;
+            }
+        }
+        if a.gelen && a.asama == 0: KucukDugme {
+            metin: "Kabul et";
+            renk: #248046;
+            y: (parent.height - self.height) / 2;
+            tiklandi => { root.kabul(); }
+        }
+        if a.gelen && a.asama == 0: KucukDugme {
+            metin: "Reddet";
+            renk: #a12d2f;
+            y: (parent.height - self.height) / 2;
+            tiklandi => { root.red(); }
+        }
+        if (!a.gelen && a.asama == 0) || a.asama == 1: KucukDugme {
+            metin: "İptal";
+            y: (parent.height - self.height) / 2;
+            tiklandi => { root.iptal(); }
+        }
+        if a.gelen && a.asama == 2: KucukDugme {
+            metin: "📁 Göster";
+            y: (parent.height - self.height) / 2;
+            tiklandi => { root.goster(); }
+        }
+        if a.asama >= 2: KucukDugme {
+            metin: "×";
+            renk: transparent;
+            y: (parent.height - self.height) / 2;
+            tiklandi => { root.kaldir(); }
+        }
+    }
+}
+
 component OdaSayfasi inherits Rectangle {
     in property <string> sunucu-adi;
     in property <string> sifre;
@@ -483,10 +606,21 @@ component OdaSayfasi inherits Rectangle {
     callback yayin-durdur();
     callback izle(string);
     callback izlemeyi-birak();
+    // Dosya paylaşımı
+    in property <[Aktarim]> aktarimlar;
+    in-out property <bool> dosya-alimi;
+    callback dosya-alimi-degistir(bool);
+    callback dosya-gonder(string);
+    callback aktarim-karar(string, bool);
+    callback aktarim-iptal(string);
+    callback aktarim-goster(string);
+    callback aktarim-kaldir(string);
 
     in-out property <bool> paylasim-acik;
     property <string> menu-id;
     property <string> menu-ad;
+    property <bool> menu-ben;
+    property <bool> menu-dosya;
     property <int> menu-ses: 100;
     property <length> menu-x;
     property <length> menu-y;
@@ -496,8 +630,10 @@ component OdaSayfasi inherits Rectangle {
         root.menu-id = u.id;
         root.menu-ad = u.ad;
         root.menu-ses = u.ses;
+        root.menu-ben = u.ben;
+        root.menu-dosya = u.dosya-alir;
         root.menu-x = Math.min(x, root.width - 268px);
-        root.menu-y = Math.min(y, root.height - 140px);
+        root.menu-y = Math.min(y, root.height - 198px);
         menu.show();
     }
 
@@ -611,6 +747,26 @@ component OdaSayfasi inherits Rectangle {
                                 toggled => { root.host-olabilir-degistir(self.checked); }
                             }
                         }
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            CheckBox {
+                                text: "Dosya alımı";
+                                checked <=> root.dosya-alimi;
+                                toggled => { root.dosya-alimi-degistir(self.checked); }
+                            }
+                        }
+                        HorizontalLayout {
+                            padding-left: 16px;
+                            padding-right: 8px;
+                            Text {
+                                text: root.dosya-alimi
+                                    ? "Açık: odadakiler sana dosya teklif edebilir, her dosyayı sen onaylarsın."
+                                    : "Kapalı: kimse sana dosya gönderemez.";
+                                color: Renk.soluk;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                        }
                     }
                 }
                 // Alt panel: ben + mik/sağır/ayrıl
@@ -697,6 +853,27 @@ component OdaSayfasi inherits Rectangle {
                     izle(id) => { root.izle(id); }
                 }
             }
+            // Dosya aktarımları
+            if root.aktarimlar.length > 0: Rectangle {
+                height: Math.min(root.aktarimlar.length, 3) * 66px + 8px;
+                ScrollView {
+                    VerticalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-top: 4px;
+                        spacing: 6px;
+                        alignment: start;
+                        for a in root.aktarimlar: AktarimSatiri {
+                            a: a;
+                            kabul => { root.aktarim-karar(a.id, true); }
+                            red => { root.aktarim-karar(a.id, false); }
+                            iptal => { root.aktarim-iptal(a.id); }
+                            goster => { root.aktarim-goster(a.id); }
+                            kaldir => { root.aktarim-kaldir(a.id); }
+                        }
+                    }
+                }
+            }
             // Bildirimler (son birkaç olay)
             Rectangle {
                 height: 28px * Math.min(root.bildirimler.length, 3) + (root.bildirimler.length > 0 ? 8px : 0px);
@@ -713,8 +890,11 @@ component OdaSayfasi inherits Rectangle {
         x: root.menu-x;
         y: root.menu-y;
         ad: root.menu-ad;
+        ben: root.menu-ben;
+        dosya-alir: root.menu-dosya;
         ses: root.menu-ses;
         degisti(v) => { root.ses-ayarla(root.menu-id, v); }
+        dosya-gonder => { root.dosya-gonder(root.menu-id); }
     }
 
     // Ekran paylaşımı paneli (koyu arka planın üstünde, dışına tıklayınca kapanır).
@@ -776,6 +956,8 @@ export component AnaPencere inherits Window {
     in-out property <image> izlenen-kare;
     in-out property <string> izleme-bilgi;
     in-out property <bool> paylasim-acik;
+    in-out property <[Aktarim]> aktarimlar;
+    in-out property <bool> dosya-alimi: false;
 
     callback katil();
     pure callback sifre-uret() -> string;
@@ -790,6 +972,12 @@ export component AnaPencere inherits Window {
     callback yayin-durdur();
     callback izle(string);
     callback izlemeyi-birak();
+    callback dosya-alimi-degistir(bool);
+    callback dosya-gonder(string);
+    callback aktarim-karar(string, bool);
+    callback aktarim-iptal(string);
+    callback aktarim-goster(string);
+    callback aktarim-kaldir(string);
 
     if root.sayfa < 2: GirisSayfasi {
         sunucu-adi <=> root.sunucu-adi;
@@ -837,5 +1025,13 @@ export component AnaPencere inherits Window {
         yayin-durdur => { root.yayin-durdur(); }
         izle(id) => { root.izle(id); }
         izlemeyi-birak => { root.izlemeyi-birak(); }
+        aktarimlar: root.aktarimlar;
+        dosya-alimi <=> root.dosya-alimi;
+        dosya-alimi-degistir(a) => { root.dosya-alimi-degistir(a); }
+        dosya-gonder(id) => { root.dosya-gonder(id); }
+        aktarim-karar(id, k) => { root.aktarim-karar(id, k); }
+        aktarim-iptal(id) => { root.aktarim-iptal(id); }
+        aktarim-goster(id) => { root.aktarim-goster(id); }
+        aktarim-kaldir(id) => { root.aktarim-kaldir(id); }
     }
 }

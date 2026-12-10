@@ -1,4 +1,4 @@
-﻿// Sürüm derlemesinde arka planda konsol penceresi açılmasın.
+// Sürüm derlemesinde arka planda konsol penceresi açılmasın.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::cell::RefCell;
@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cekirdek::oturum::{Dagitim, KatilmaAyari, OdaOlayi, OdaOturumu};
+use cekirdek::oturum::{Dagitim, KatilmaAyari, OdaOlayi, OdaOturumu, boyut_yaz};
+use cekirdek::dosya::{AktarimDurumu, AktarimGorunum, Yon};
 use cekirdek::sifre_uret;
 use cekirdek::yayin::{YayinOzeti, YayinVerici};
 use goruntu::yakalama::{self, KaynakSecenegi, Yayin, YayinAyari};
@@ -87,6 +88,10 @@ fn main() -> anyhow::Result<()> {
                 takma_ad,
                 host_olabilir: ui.get_host_olabilir(),
                 ses_aygitlari: true,
+                dosya_alimi: ui.get_dosya_alimi(),
+                dosya_klasoru: std::env::var_os("SES_YAYIN_DOSYA_KLASORU")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(cekirdek::oturum::varsayilan_dosya_klasoru),
             };
             let zayif = zayif.clone();
             let oturum = oturum.clone();
@@ -108,6 +113,9 @@ fn main() -> anyhow::Result<()> {
                                     Ok(OdaOlayi::HostDegisti { ad, ben: false }) => format!("👑 Host: {ad}"),
                                     Ok(OdaOlayi::HostAraniyor) => {
                                         "⏳ Odada host yok; host olabilen biri bekleniyor".into()
+                                    }
+                                    Ok(OdaOlayi::DosyaTeklifi { kimden, dosya, boyut, .. }) => {
+                                        format!("📄 {kimden} dosya göndermek istiyor: {dosya} ({})", boyut_yaz(boyut))
                                     }
                                     Ok(OdaOlayi::Bilgi(m)) => m,
                                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -181,6 +189,87 @@ fn main() -> anyhow::Result<()> {
             let Ok(id) = id.parse::<iroh::EndpointId>() else { return };
             if let Some(o) = oturum.lock().expect("kilit").as_ref() {
                 o.ses_ayarla(&id, yuzde.clamp(0, 500) as u16);
+            }
+        });
+    }
+
+    // ---- Dosya paylaşımı ----
+    let aktarimlar = Rc::new(VecModel::<Aktarim>::default());
+    ui.set_aktarimlar(ModelRc::from(aktarimlar.clone()));
+    {
+        let oturum = oturum.clone();
+        ui.on_dosya_alimi_degistir(move |acik| {
+            if let Some(o) = oturum.lock().expect("kilit").as_ref() {
+                o.dosya_alimi_ayarla(acik);
+            }
+        });
+    }
+    {
+        let zayif = ui.as_weak();
+        let oturum = oturum.clone();
+        let rt = rt.handle().clone();
+        ui.on_dosya_gonder(move |id| {
+            let Ok(kime) = id.parse::<iroh::EndpointId>() else { return };
+            let (zayif, oturum, rt) = (zayif.clone(), oturum.clone(), rt.clone());
+            // Dosya seçme penceresi kendi iş parçacığında (arayüz donmasın).
+            std::thread::spawn(move || {
+                // Test kancası: dosya seçme penceresi yerine bu dosya.
+                let dosyalar = match std::env::var_os("SES_YAYIN_TEST_DOSYA") {
+                    Some(d) => Some(vec![std::path::PathBuf::from(d)]),
+                    None => rfd::FileDialog::new().set_title("Gönderilecek dosyaları seç").pick_files(),
+                };
+                let Some(dosyalar) = dosyalar else { return };
+                let _rt = rt.enter();
+                let mut hatalar = Vec::new();
+                if let Some(o) = oturum.lock().expect("kilit").as_ref() {
+                    for d in dosyalar {
+                        if let Err(e) = o.dosya_gonder(kime, d) {
+                            hatalar.push(format!("Gönderilemedi: {e:#}"));
+                        }
+                    }
+                }
+                for h in hatalar {
+                    tracing_hata(&zayif, h);
+                }
+            });
+        });
+    }
+    {
+        let oturum = oturum.clone();
+        ui.on_aktarim_karar(move |id, kabul| {
+            if let (Ok(id), Some(o)) = (id.parse::<u64>(), oturum.lock().expect("kilit").as_ref()) {
+                o.aktarim_karar(id, kabul);
+            }
+        });
+    }
+    {
+        let oturum = oturum.clone();
+        ui.on_aktarim_iptal(move |id| {
+            if let (Ok(id), Some(o)) = (id.parse::<u64>(), oturum.lock().expect("kilit").as_ref()) {
+                o.aktarim_iptal(id);
+            }
+        });
+    }
+    {
+        let oturum = oturum.clone();
+        ui.on_aktarim_kaldir(move |id| {
+            if let (Ok(id), Some(o)) = (id.parse::<u64>(), oturum.lock().expect("kilit").as_ref()) {
+                o.aktarim_kaldir(id);
+            }
+        });
+    }
+    {
+        let oturum = oturum.clone();
+        ui.on_aktarim_goster(move |id| {
+            let Ok(id) = id.parse::<u64>() else { return };
+            let yol = oturum.lock().expect("kilit").as_ref().and_then(|o| {
+                o.aktarimlar().into_iter().find(|a| a.id == id).and_then(|a| match a.durum {
+                    AktarimDurumu::Tamam(y) => Some(y),
+                    _ => None,
+                })
+            });
+            if let Some(y) = yol {
+                klasorde_goster(&y);
             }
         });
     }
@@ -312,7 +401,9 @@ fn main() -> anyhow::Result<()> {
         let yayin = yayin.clone();
         let izleme = izleme.clone();
         let nesil = izleme_nesli.clone();
+        let aktarimlar = aktarimlar.clone();
         ui.on_ayril(move || {
+            aktarimlar.set_vec(Vec::new());
             yayini_durdur(&yayin);
             nesil.fetch_add(1, Ordering::SeqCst);
             if let Some(ui) = zayif.upgrade() {
@@ -366,12 +457,15 @@ fn main() -> anyhow::Result<()> {
                         .map(|y| format!("{}×{} • {} fps", y.genislik, y.yukseklik, y.fps))
                         .unwrap_or_default()
                         .into(),
+                    dosya_alir: u.dosya_alir,
                 })
                 .collect();
             let durum = durum_metni(o);
+            let yeni_aktarimlar: Vec<Aktarim> = o.aktarimlar().iter().map(aktarim_satiri).collect();
             drop(kilit);
 
             model_guncelle(&uyeler, yeni);
+            model_guncelle(&aktarimlar, yeni_aktarimlar);
             if ui.get_durum_metni() != durum {
                 ui.set_durum_metni(durum.into());
             }
@@ -619,8 +713,63 @@ fn durum_metni(o: &OdaOturumu) -> String {
     format!("{kisi} kişi • {dagitim} • {ping}")
 }
 
+fn aktarim_satiri(a: &AktarimGorunum) -> Aktarim {
+    let gelen = a.yon == Yon::Gelen;
+    let boyut = boyut_yaz(a.boyut);
+    let (alt, asama) = match &a.durum {
+        AktarimDurumu::Hazirlaniyor => (format!("{} • hazırlanıyor (özet hesaplanıyor)", boyut), 0),
+        AktarimDurumu::OnayBekliyor if gelen => (format!("{} gönderiyor • {}", a.karsi_ad, boyut), 0),
+        AktarimDurumu::OnayBekliyor => (format!("{} onayı bekleniyor • {}", a.karsi_ad, boyut), 0),
+        AktarimDurumu::Aktariliyor => {
+            let kalan = if a.hiz > 1.0 { (a.boyut.saturating_sub(a.aktarilan)) as f64 / a.hiz } else { 0.0 };
+            let sure = if kalan >= 60.0 {
+                format!("~{:.0} dk", kalan / 60.0)
+            } else {
+                format!("~{:.0} sn", kalan)
+            };
+            (
+                format!(
+                    "{} • {} / {} • {}/sn • {}",
+                    if gelen { format!("{} → sen", a.karsi_ad) } else { format!("sen → {}", a.karsi_ad) },
+                    boyut_yaz(a.aktarilan),
+                    boyut,
+                    boyut_yaz(a.hiz as u64),
+                    sure
+                ),
+                1,
+            )
+        }
+        AktarimDurumu::Dogrulaniyor => (format!("{} • doğrulanıyor...", boyut), 1),
+        AktarimDurumu::Tamam(_) if gelen => (format!("Alındı ve doğrulandı • {} • {}", boyut, a.karsi_ad), 2),
+        AktarimDurumu::Tamam(_) => (format!("{} aldı • {}", a.karsi_ad, boyut), 2),
+        AktarimDurumu::Reddedildi(n) => (format!("Reddedildi ({n})"), 3),
+        AktarimDurumu::Hata(m) => (format!("Hata: {m}"), 3),
+        AktarimDurumu::Iptal => ("İptal edildi".into(), 3),
+    };
+    Aktarim {
+        id: a.id.to_string().into(),
+        gelen,
+        baslik: a.dosya_adi.clone().into(),
+        alt: alt.into(),
+        oran: if a.boyut == 0 { 1.0 } else { (a.aktarilan as f64 / a.boyut as f64) as f32 },
+        asama,
+        uyari: gelen && a.calistirilabilir,
+    }
+}
+
+/// Dosyayı Gezgin'de seçili olarak gösterir (açmaz).
+fn klasorde_goster(yol: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", yol.display())).spawn();
+    }
+    #[cfg(not(windows))]
+    let _ = yol;
+}
+
 /// Sadece değişen satırları güncelle (açık sağ tık menüsü ve animasyonlar bozulmasın).
-fn model_guncelle(model: &VecModel<Uye>, yeni: Vec<Uye>) {
+fn model_guncelle<T: Clone + PartialEq + 'static>(model: &VecModel<T>, yeni: Vec<T>) {
     if model.row_count() != yeni.len() {
         model.set_vec(yeni);
         return;
@@ -701,6 +850,49 @@ mod gelistirici {
             zamanlayicilar.push(t);
         }
 
+        // SES_YAYIN_DOSYA_ALIMI=1: dosya alımı açık başlar.
+        // SES_YAYIN_OTOMATIK_GONDER=1: alımı açık ilk kişiye SES_YAYIN_TEST_DOSYA'yı gönderir.
+        // SES_YAYIN_OTOMATIK_KABUL=<sn>: gelen teklifi bu kadar bekledikten sonra kabul eder.
+        if std::env::var("SES_YAYIN_DOSYA_ALIMI").is_ok() {
+            ui.set_dosya_alimi(true);
+        }
+        if std::env::var("SES_YAYIN_OTOMATIK_GONDER").is_ok() {
+            let zayif = ui.as_weak();
+            let mut gonderildi = false;
+            let t = Timer::default();
+            t.start(TimerMode::Repeated, Duration::from_millis(1000), move || {
+                let Some(ui) = zayif.upgrade() else { return };
+                if gonderildi || ui.get_sayfa() != 2 {
+                    return;
+                }
+                if let Some(u) = ui.get_uyeler().iter().find(|u| u.dosya_alir && !u.ben) {
+                    gonderildi = true;
+                    ui.invoke_dosya_gonder(u.id.clone());
+                }
+            });
+            zamanlayicilar.push(t);
+        }
+        if let Some(sn) = std::env::var("SES_YAYIN_OTOMATIK_KABUL").ok().and_then(|s| s.parse::<u32>().ok()) {
+            let zayif = ui.as_weak();
+            let mut gordu = 0u32;
+            let t = Timer::default();
+            t.start(TimerMode::Repeated, Duration::from_millis(500), move || {
+                let Some(ui) = zayif.upgrade() else { return };
+                let bekleyen = ui.get_aktarimlar().iter().find(|a| a.gelen && a.asama == 0);
+                match bekleyen {
+                    Some(a) => {
+                        gordu += 1;
+                        if gordu >= sn * 2 {
+                            gordu = 0;
+                            ui.invoke_aktarim_karar(a.id.clone(), true);
+                        }
+                    }
+                    None => gordu = 0,
+                }
+            });
+            zamanlayicilar.push(t);
+        }
+
         if let Ok(klasor) = std::env::var("SES_YAYIN_GORUNTU") {
             let klasor = std::path::PathBuf::from(klasor);
             let zayif = ui.as_weak();
@@ -717,6 +909,7 @@ mod gelistirici {
                     // İlk görüntü liste otursun diye 6 sn sonra; sonra her 5 sn'de bir güncellenir.
                     if oda_sayac >= 12 && oda_sayac % 10 == 2 {
                         kaydet(&ui, &klasor.join("oda.bmp"));
+                        kaydet(&ui, &klasor.join(format!("oda-{:02}.bmp", oda_sayac / 10)));
                     }
                 }
             });

@@ -28,7 +28,10 @@ use crate::bulusma::{Bulusma, YENILEME_ARALIGI};
 use crate::oda::OdaAnahtari;
 use crate::ses::aygit::{self, SesAygitlari};
 use crate::ses::{KisaId, SesMotoru, kisa_id};
+pub use crate::dosya::boyut_yaz;
+use crate::dosya::{self, AktarimGorunum, Aktarimlar, AlimAyari, DosyaTeklifi};
 use crate::yayin::{YayinAlici, YayinOzeti, YayinVerici, Yayinci};
+use std::path::PathBuf;
 
 /// Bu sayıya kadar (dahil) herkes herkese doğrudan gönderir.
 pub const DOGRUDAN_SINIR: usize = 8;
@@ -55,10 +58,17 @@ pub struct UyeOzet {
     /// Ekran paylaşıyorsa yayın bilgisi.
     #[serde(default)]
     pub yayin: Option<YayinOzeti>,
+    /// Dosya almaya açık mı (varsayılan kapalı).
+    #[serde(default)]
+    pub dosya_alir: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-enum Kontrol {
+pub(crate) enum Kontrol {
+    /// Yeni akışta ilk mesaj: dosya göndermek istiyorum.
+    Dosya(DosyaTeklifi),
+    /// Üye → host: dosya alımını açtım/kapattım.
+    DosyaAlir(bool),
     /// Yeni akışta ilk mesaj: "senin yayınını izlemek istiyorum".
     Izle,
     /// Üye → host: ekran paylaşımına başladım / bitirdim.
@@ -85,7 +95,14 @@ pub enum OdaOlayi {
     HostDegisti { ad: String, ben: bool },
     /// Host yok ve ben host olamıyorum: bekleniyor.
     HostAraniyor,
+    /// Biri dosya göndermek istiyor (onay bekliyor).
+    DosyaTeklifi { id: u64, kimden: String, dosya: String, boyut: u64 },
     Bilgi(String),
+}
+
+/// `dosya` modülünün akışa yazdığı ilk mesaj.
+pub(crate) fn dosya_teklif_mesaji(t: DosyaTeklifi) -> Kontrol {
+    Kontrol::Dosya(t)
 }
 
 /// Arayüzde gösterilecek bir üye.
@@ -98,6 +115,7 @@ pub struct UyeGorunum {
     pub ben: bool,
     pub konusuyor: bool,
     pub yayin: Option<YayinOzeti>,
+    pub dosya_alir: bool,
     /// Sesi: 0-500 (%).
     pub ses_yuzde: u16,
     /// Bu kişiye bağlantı yolu ("doğrudan P2P, RTT 12 ms" gibi). Kendim için boş.
@@ -112,6 +130,20 @@ pub struct KatilmaAyari {
     pub host_olabilir: bool,
     /// Mikrofon/hoparlör açılsın mı (testlerde kapalı).
     pub ses_aygitlari: bool,
+    /// Dosya alımı (güvenlik için varsayılan kapalı).
+    pub dosya_alimi: bool,
+    /// Gelen dosyaların kaydedileceği klasör.
+    pub dosya_klasoru: PathBuf,
+}
+
+/// Varsayılan indirme klasörü: `<kullanıcı>\Downloads\Ses Yayin`.
+pub fn varsayilan_dosya_klasoru() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Downloads")
+        .join("Ses Yayin")
 }
 
 struct Baglanti {
@@ -121,6 +153,7 @@ struct Baglanti {
     kontrol: Option<mpsc::UnboundedSender<Kontrol>>,
     host_olabilir: bool,
     yayin: Option<YayinOzeti>,
+    dosya_alir: bool,
 }
 
 struct Durum {
@@ -137,6 +170,7 @@ struct Durum {
     /// Üye tarafında: host'a mesaj göndermek için.
     host_kontrol: Option<mpsc::UnboundedSender<Kontrol>>,
     ben_yayin: Option<YayinOzeti>,
+    ben_dosya_alir: bool,
 }
 
 struct Ic {
@@ -151,6 +185,8 @@ struct Ic {
     host_gorevleri: Mutex<Vec<JoinHandle<()>>>,
     ayriliyor: AtomicBool,
     yayinci: Mutex<Option<Arc<Yayinci>>>,
+    aktarimlar: Arc<Aktarimlar>,
+    dosya_klasoru: PathBuf,
 }
 
 pub struct OdaOturumu {
@@ -185,6 +221,7 @@ impl OdaOturumu {
                 ben_host_olabilir: ayar.host_olabilir,
                 host_kontrol: None,
                 ben_yayin: None,
+                ben_dosya_alir: ayar.dosya_alimi,
             }),
             dugum,
             olay,
@@ -192,6 +229,8 @@ impl OdaOturumu {
             host_gorevleri: Mutex::new(Vec::new()),
             ayriliyor: AtomicBool::new(false),
             yayinci: Mutex::new(None),
+            aktarimlar: Arc::new(Aktarimlar::default()),
+            dosya_klasoru: ayar.dosya_klasoru,
         });
 
         ic.gorev(kabul_dongusu(ic.clone()));
@@ -276,6 +315,7 @@ impl OdaOturumu {
                     host_olabilir: if u.id == ben { d.ben_host_olabilir } else { u.host_olabilir },
                     ben: u.id == ben,
                     yayin: if u.id == ben { d.ben_yayin } else { u.yayin },
+                    dosya_alir: if u.id == ben { d.ben_dosya_alir } else { u.dosya_alir },
                     konusuyor: if u.id == ben {
                         !self.ic.motor.mikrofon_kapali_mi() && self.ic.motor.mikrofon_seviyesi() > 0.003
                     } else {
@@ -339,25 +379,88 @@ impl OdaOturumu {
 }
 
 async fn izle_ic(ic: Arc<Ic>, yayinci: EndpointId) -> Result<YayinAlici> {
-    {
-        let ic = &ic;
-        if yayinci == ic.dugum.id() {
-            bail!("kendi yayınını izleyemezsin");
-        }
-        let conn = ic.durum.lock().expect("kilit").baglantilar.get(&yayinci).map(|b| b.conn.clone());
-        let conn = match conn {
-            Some(c) => c,
-            None => {
-                let e = ic.dugum.baglan(yayinci).await.context("yayıncıya bağlanılamadı")?;
-                let (conn, ad, mut gonder, al) = e.parcala();
-                ag::kontrol_yaz(&mut gonder, &Kontrol::Es).await?;
-                dogrudan_es(ic.clone(), conn.clone(), ad, gonder, al);
-                conn
-            }
+    if yayinci == ic.dugum.id() {
+        bail!("kendi yayınını izleyemezsin");
+    }
+    let conn = baglanti_al(&ic, yayinci).await.context("yayıncıya bağlanılamadı")?;
+    let (mut gonder, al) = conn.open_bi().await.context("izleme akışı açılamadı")?;
+    ag::kontrol_yaz(&mut gonder, &Kontrol::Izle).await?;
+    Ok(YayinAlici::baslat(yayinci, gonder, al))
+}
+
+/// Bir üyeyle mevcut bağlantıyı döndürür; yoksa doğrudan bağlantı kurar.
+async fn baglanti_al(ic: &Arc<Ic>, kim: EndpointId) -> Result<Connection> {
+    let conn = ic.durum.lock().expect("kilit").baglantilar.get(&kim).map(|b| b.conn.clone());
+    if let Some(c) = conn {
+        return Ok(c);
+    }
+    let e = ic.dugum.baglan(kim).await?;
+    let (conn, ad, mut gonder, al) = e.parcala();
+    ag::kontrol_yaz(&mut gonder, &Kontrol::Es).await?;
+    dogrudan_es(ic.clone(), conn.clone(), ad, gonder, al);
+    Ok(conn)
+}
+
+impl OdaOturumu {
+    pub fn dosya_alimi_acik(&self) -> bool {
+        self.ic.durum.lock().expect("kilit").ben_dosya_alir
+    }
+
+    /// Dosya alımını açar/kapatır ve odaya duyurur (kapalıyken gelen teklifler otomatik reddedilir).
+    pub fn dosya_alimi_ayarla(&self, acik: bool) {
+        let ic = &self.ic;
+        let host_kontrol = {
+            let mut d = ic.durum.lock().expect("kilit");
+            d.ben_dosya_alir = acik;
+            d.host_kontrol.clone()
         };
-        let (mut gonder, al) = conn.open_bi().await.context("izleme akışı açılamadı")?;
-        ag::kontrol_yaz(&mut gonder, &Kontrol::Izle).await?;
-        Ok(YayinAlici::baslat(yayinci, gonder, al))
+        if ic.ben_host() {
+            ic.durum_yayinla();
+        } else if let Some(k) = host_kontrol {
+            let _ = k.send(Kontrol::DosyaAlir(acik));
+        }
+    }
+
+    pub fn dosya_klasoru(&self) -> &std::path::Path {
+        &self.ic.dosya_klasoru
+    }
+
+    /// Bir üyeye dosya gönderir (arka planda). Aktarımın kimliğini döndürür.
+    pub fn dosya_gonder(&self, kime: EndpointId, yol: PathBuf) -> Result<u64> {
+        let ic = self.ic.clone();
+        if kime == ic.dugum.id() {
+            bail!("kendine dosya gönderemezsin");
+        }
+        let ad = ic.ad_bul(&kime);
+        let ic2 = ic.clone();
+        let akis = async move {
+            let conn = baglanti_al(&ic2, kime).await.context("alıcıya bağlanılamadı")?;
+            conn.open_bi().await.context("aktarım akışı açılamadı")
+        };
+        let a = dosya::gonder(&ic.aktarimlar, kime, ad, yol, akis)?;
+        Ok(a.id)
+    }
+
+    pub fn aktarimlar(&self) -> Vec<AktarimGorunum> {
+        self.ic.aktarimlar.gorunumler()
+    }
+
+    /// Gelen dosya teklifine karar ver.
+    pub fn aktarim_karar(&self, id: u64, kabul: bool) {
+        if let Some(a) = self.ic.aktarimlar.bul(id) {
+            a.karar_ver(kabul);
+        }
+    }
+
+    pub fn aktarim_iptal(&self, id: u64) {
+        if let Some(a) = self.ic.aktarimlar.bul(id) {
+            a.iptal_et();
+        }
+    }
+
+    /// Bitmiş bir aktarımı listeden kaldırır.
+    pub fn aktarim_kaldir(&self, id: u64) {
+        self.ic.aktarimlar.kaldir(id);
     }
 }
 
@@ -366,6 +469,7 @@ impl OdaOturumu {
     pub async fn ayril(self) {
         let ic = &self.ic;
         ic.ayriliyor.store(true, Ordering::SeqCst);
+        ic.aktarimlar.hepsini_iptal();
         if let Some(y) = ic.yayinci.lock().expect("kilit").take() {
             y.kapat();
         }
@@ -505,6 +609,7 @@ impl Ic {
             host: true,
             host_olabilir: d.ben_host_olabilir,
             yayin: d.ben_yayin,
+            dosya_alir: d.ben_dosya_alir,
         }];
         let sira = d.sira.clone();
         for id in sira {
@@ -515,6 +620,7 @@ impl Ic {
                     host: false,
                     host_olabilir: b.host_olabilir,
                     yayin: b.yayin,
+                    dosya_alir: b.dosya_alir,
                 });
             }
         }
@@ -683,7 +789,7 @@ fn yeni_uye(ic: Arc<Ic>, conn: Connection, ad: String, gonder: SendStream, al: R
         let mut d = ic.durum.lock().expect("kilit");
         d.baglanti_ekle(
             id,
-            Baglanti { conn: conn.clone(), ad: ad.clone(), kontrol: Some(ktx.clone()), host_olabilir, yayin: None },
+            Baglanti { conn: conn.clone(), ad: ad.clone(), kontrol: Some(ktx.clone()), host_olabilir, yayin: None, dosya_alir: false },
         );
         if !d.sira.contains(&id) {
             d.sira.push(id);
@@ -731,11 +837,14 @@ fn host_baglantisi(ic: Arc<Ic>, conn: Connection, ad: String, gonder: SendStream
         d.sira.clear();
         d.baglanti_ekle(
             id,
-            Baglanti { conn: conn.clone(), ad: ad.clone(), kontrol: None, host_olabilir: true, yayin: None },
+            Baglanti { conn: conn.clone(), ad: ad.clone(), kontrol: None, host_olabilir: true, yayin: None, dosya_alir: false },
         );
         // Yayındaysam yeni host'a da bildir.
         if let Some(y) = d.ben_yayin {
             let _ = ktx.send(Kontrol::Yayin(Some(y)));
+        }
+        if d.ben_dosya_alir {
+            let _ = ktx.send(Kontrol::DosyaAlir(true));
         }
         d.nesil
     };
@@ -827,7 +936,7 @@ fn dogrudan_es(ic: Arc<Ic>, conn: Connection, ad: String, gonder: SendStream, al
             conn.close(0u32.into(), b"zaten bagli");
             return;
         }
-        d.baglanti_ekle(id, Baglanti { conn: conn.clone(), ad, kontrol: None, host_olabilir: false, yayin: None });
+        d.baglanti_ekle(id, Baglanti { conn: conn.clone(), ad, kontrol: None, host_olabilir: false, yayin: None, dosya_alir: false });
     }
     ic.hedefleri_guncelle();
     ic.gorev(akis_kabul(ic.clone(), conn.clone()));
@@ -848,14 +957,34 @@ async fn akis_kabul(ic: Arc<Ic>, conn: Connection) {
         let ic = ic.clone();
         tokio::spawn(async move {
             let ilk = tokio::time::timeout(ILK_MESAJ_SURESI, ag::kontrol_oku::<Kontrol>(&mut al)).await;
-            if let Ok(Ok(Some(Kontrol::Izle))) = ilk {
-                let yayinci = ic.yayinci.lock().expect("kilit").clone();
-                if let Some(y) = yayinci {
-                    y.izleyici_ekle(id, gonder, al);
-                    let ad = ic.ad_bul(&id);
-                    ic.olay(OdaOlayi::Bilgi(format!("{ad} yayınını izliyor")));
+            match ilk {
+                Ok(Ok(Some(Kontrol::Izle))) => {
+                    let yayinci = ic.yayinci.lock().expect("kilit").clone();
+                    if let Some(y) = yayinci {
+                        y.izleyici_ekle(id, gonder, al);
+                        let ad = ic.ad_bul(&id);
+                        ic.olay(OdaOlayi::Bilgi(format!("{ad} yayınını izliyor")));
+                    }
+                    // Yayın yoksa akışlar bırakılır; izleyici akışın bittiğini görür.
                 }
-                // Yayın yoksa akışlar bırakılır; izleyici akışın bittiğini görür.
+                Ok(Ok(Some(Kontrol::Dosya(teklif)))) => {
+                    let ad = ic.ad_bul(&id);
+                    let ayar = AlimAyari {
+                        acik: ic.durum.lock().expect("kilit").ben_dosya_alir,
+                        klasor: ic.dosya_klasoru.clone(),
+                    };
+                    let ic2 = ic.clone();
+                    dosya::al(ic.aktarimlar.clone(), id, ad.clone(), teklif, ayar, gonder, al, move |a| {
+                        ic2.olay(OdaOlayi::DosyaTeklifi {
+                            id: a.id,
+                            kimden: ad,
+                            dosya: a.dosya_adi.clone(),
+                            boyut: a.boyut,
+                        });
+                    })
+                    .await;
+                }
+                _ => {}
             }
         });
     }
@@ -884,6 +1013,12 @@ async fn host_kontrol_okuyucu(ic: Arc<Ic>, uye: EndpointId, mut al: RecvStream, 
             Kontrol::Yayin(y) => {
                 if let Some(b) = ic.durum.lock().expect("kilit").baglantilar.get_mut(&uye) {
                     b.yayin = y;
+                }
+                ic.durum_yayinla();
+            }
+            Kontrol::DosyaAlir(a) => {
+                if let Some(b) = ic.durum.lock().expect("kilit").baglantilar.get_mut(&uye) {
+                    b.dosya_alir = a;
                 }
                 ic.durum_yayinla();
             }
@@ -1033,7 +1168,7 @@ mod testler {
 
     fn uye(n: u8, host: bool, olabilir: bool) -> UyeOzet {
         let id = iroh::SecretKey::from_bytes(&[n; 32]).public();
-        UyeOzet { id, ad: format!("U{n}"), host, host_olabilir: olabilir, yayin: None }
+        UyeOzet { id, ad: format!("U{n}"), host, host_olabilir: olabilir, yayin: None, dosya_alir: false }
     }
 
     #[test]

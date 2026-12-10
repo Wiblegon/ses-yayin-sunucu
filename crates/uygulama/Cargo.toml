@@ -14,6 +14,7 @@ anyhow = "1.0.105"
 cekirdek = { version = "0.1.0", path = "../cekirdek" }
 goruntu = { path = "../goruntu" }
 iroh = "1.6.0"
+rfd = { version = "0.18", default-features = false }
 # Yazılım çizici: OpenGL'e göre boşta ~50 MB daha az RAM, sadece değişen bölgeyi çizer.
 # Ekran paylaşımı izleme (Faz 5) gerekirse GPU çiziciye dönülebilir.
 slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility"] }

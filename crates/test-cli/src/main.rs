@@ -34,6 +34,18 @@ enum Komut {
         /// Host olmak istemiyorsan: host yoksa beklersin.
         #[arg(long)]
         host_olamam: bool,
+        /// Dosya alımını aç (varsayılan kapalı)
+        #[arg(long)]
+        dosya_al: bool,
+        /// Gelen dosyaların klasörü (varsayılan: İndirilenler\Ses Yayin)
+        #[arg(long)]
+        klasor: Option<std::path::PathBuf>,
+    },
+    /// Faz 6 testi: dosya aktarımı (hız, doğrulama, red, iptal + kaldığı yerden devam).
+    DosyaTest {
+        /// Test dosyası boyutu (MB)
+        #[arg(long, default_value_t = 1024)]
+        mb: u64,
     },
     /// Mikrofon ve hoparlörü açıp 5 sn mikrofon seviyesini gösterir.
     Cihazlar,
@@ -100,10 +112,19 @@ async fn main() -> Result<()> {
             println!("{}", sifre_uret());
             Ok(())
         }
-        Komut::Katil { ad, sifre, takma_ad, host_olamam } => {
-            katil(KatilmaAyari { ad, sifre, takma_ad, host_olabilir: !host_olamam, ses_aygitlari: true })
-                .await
+        Komut::Katil { ad, sifre, takma_ad, host_olamam, dosya_al, klasor } => {
+            katil(KatilmaAyari {
+                ad,
+                sifre,
+                takma_ad,
+                host_olabilir: !host_olamam,
+                ses_aygitlari: true,
+                dosya_alimi: dosya_al,
+                dosya_klasoru: klasor.unwrap_or_else(oturum::varsayilan_dosya_klasoru),
+            })
+            .await
         }
+        Komut::DosyaTest { mb } => dosya_test::calistir(mb).await,
         Komut::Cihazlar => cihazlar().await,
         Komut::SesOzTest { kisi } => ses_oz_test(kisi).await,
         Komut::OzTest => oz_test().await,
@@ -119,6 +140,8 @@ async fn main() -> Result<()> {
                 takma_ad: "CokenHost".into(),
                 host_olabilir: true,
                 ses_aygitlari: false,
+                dosya_alimi: false,
+                dosya_klasoru: cekirdek::oturum::varsayilan_dosya_klasoru(),
             })
             .await?;
             println!("HAZIR {}", if o.host_mu() { "host" } else { "uye" });
@@ -129,6 +152,7 @@ async fn main() -> Result<()> {
 }
 
 mod devir;
+mod dosya_test;
 mod goruntu_test;
 mod yayin_test;
 
@@ -155,6 +179,10 @@ async fn katil(ayar: KatilmaAyari) -> Result<()> {
                 Ok(OdaOlayi::HostDegisti { ad, ben: true }) => println!("★ Artık host sensin (önceki host ayrıldı ya da oda boştu) [{ad}]"),
                 Ok(OdaOlayi::HostDegisti { ad, ben: false }) => println!("★ Host: {ad}"),
                 Ok(OdaOlayi::HostAraniyor) => println!("… Odada host yok, host olabilen biri bekleniyor"),
+                Ok(OdaOlayi::DosyaTeklifi { id, kimden, dosya, boyut }) => println!(
+                    "📄 {kimden} dosya göndermek istiyor: {dosya} ({}) → kabul {id} | red {id}",
+                    oturum::boyut_yaz(boyut)
+                ),
                 Ok(OdaOlayi::Bilgi(m)) => println!("· {m}"),
                 Err(_) => {}
             },
@@ -174,7 +202,7 @@ async fn katil(ayar: KatilmaAyari) -> Result<()> {
 
 fn yardim() {
     println!(
-        "Komutlar: liste | ses <ad> <0-500> | mik (mikrofonu aç/kapat) | sagir (sesi aç/kapat) | host (host olabilirim aç/kapat) | cik"
+        "Komutlar: liste | ses <ad> <0-500> | mik (mikrofonu aç/kapat) | sagir (sesi aç/kapat) | host (host olabilirim aç/kapat) | dosya (alımı aç/kapat) | gonder <ad> <yol> | kabul/red/iptal <no> | aktarim | cik"
     );
 }
 
@@ -207,6 +235,46 @@ fn komut_isle(oda: &OdaOturumu, satir: &str) -> bool {
             let o = !oda.host_olabilir_mi();
             oda.host_olabilir_ayarla(o);
             println!("Host olabilenler listesinde: {}", if o { "EVET" } else { "hayır" });
+        }
+        ["dosya"] => {
+            let a = !oda.dosya_alimi_acik();
+            oda.dosya_alimi_ayarla(a);
+            println!("Dosya alımı: {} (klasör: {})", if a { "AÇIK" } else { "kapalı" }, oda.dosya_klasoru().display());
+        }
+        ["gonder", ad, yol @ ..] if !yol.is_empty() => {
+            let yol = yol.join(" ");
+            match oda.uyeler().into_iter().find(|u| u.ad.eq_ignore_ascii_case(ad) && !u.ben) {
+                Some(u) if !u.dosya_alir => println!("{} dosya almayı kapatmış", u.ad),
+                Some(u) => match oda.dosya_gonder(u.id, yol.trim_matches('"').into()) {
+                    Ok(id) => println!("Gönderiliyor (#{id}), alıcının onayı bekleniyor"),
+                    Err(e) => println!("Gönderilemedi: {e:#}"),
+                },
+                None => println!("'{ad}' adında biri yok"),
+            }
+        }
+        ["kabul", id] | ["red", id] => match id.parse::<u64>() {
+            Ok(i) => oda.aktarim_karar(i, parca[0] == "kabul"),
+            Err(_) => println!("geçersiz numara"),
+        },
+        ["iptal", id] => {
+            if let Ok(i) = id.parse::<u64>() {
+                oda.aktarim_iptal(i);
+            }
+        }
+        ["aktarim"] | ["a"] => {
+            for a in oda.aktarimlar() {
+                println!(
+                    "#{} {} {} {} — {}/{} {:?} ({}/sn)",
+                    a.id,
+                    if a.yon == cekirdek::dosya::Yon::Gelen { "←" } else { "→" },
+                    a.karsi_ad,
+                    a.dosya_adi,
+                    oturum::boyut_yaz(a.aktarilan),
+                    oturum::boyut_yaz(a.boyut),
+                    a.durum,
+                    oturum::boyut_yaz(a.hiz as u64)
+                );
+            }
         }
         ["cik"] | ["q"] => return false,
         _ => yardim(),
@@ -244,6 +312,8 @@ async fn ses_oz_test(kisi: usize) -> Result<()> {
         takma_ad: format!("K{i}"),
         host_olabilir: i == 0,
         ses_aygitlari: false,
+        dosya_alimi: false,
+        dosya_klasoru: cekirdek::oturum::varsayilan_dosya_klasoru(),
     };
 
     println!("== {kisi} kişilik oda kuruluyor: {ad}");
