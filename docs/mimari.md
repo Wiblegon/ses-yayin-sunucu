@@ -33,9 +33,11 @@ düşük gecikmeli bir masaüstü uygulaması. Önce Windows, sonra Linux.
 5. Host çıkarsa: listede olan ve odada en uzun süredir duran kişi yeni host olur, diğerleri otomatik geçer (ses ~1 sn kesilir).
 6. Ayarlarda "Host olabilirim" anahtarı ile kişi kendini listeden çıkarır.
 
-Host, gelen sesleri/yayınları diğerlerine dağıtır (SFU gibi: sesi karıştırmaz, sadece iletir → ekstra gecikme ~0).
-**Dikkat:** 4K yayınlarda host'un **upload** hızı kritik (yayın × izleyici sayısı). İleride: ses host üzerinden,
-büyük video akışı yayıncıdan izleyiciye doğrudan (seçenek).
+**Karar (karma model):**
+- Host = oda yöneticisi (üye listesi, kim konuşuyor, kim yayında, host devri).
+- **Ses:** odada ≤8 kişi varken herkes sesini herkese doğrudan gönderir (en düşük gecikme, ses ~50 KB/sn/kişi).
+  8'in üstünde host ses dağıtıcısı olur (SFU: karıştırmaz, sadece iletir).
+- **Yayın:** yayıncı görüntüyü doğrudan izleyicilere gönderir; host'un hattı yayından etkilenmez.
 
 ## 5. Gecikme gerçekçi hedefleri
 "0" fiziksel olarak mümkün değil ama Discord'dan belirgin düşük olabilir:

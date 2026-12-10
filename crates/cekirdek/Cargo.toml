@@ -1,0 +1,16 @@
+[package]
+name = "cekirdek"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Oda anahtari, bulusma (DHT) ve P2P baglanti katmani"
+
+[dependencies]
+anyhow = "1.0.105"
+argon2 = "0.6.0"
+blake3 = "1.8.9"
+iroh = "1.6.0"
+pkarr = "9.0.0"
+rand = "0.10.5"
+tokio = { version = "1.54.1", features = ["full"] }
+tracing = "0.1.44"

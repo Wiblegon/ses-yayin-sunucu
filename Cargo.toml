@@ -1,0 +1,12 @@
+[workspace]
+resolver = "3"
+members = ["crates/cekirdek", "crates/test-cli"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "UNLICENSED"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

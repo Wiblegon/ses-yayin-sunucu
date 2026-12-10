@@ -1,0 +1,222 @@
+//! P2P bağlantı katmanı (iroh / QUIC).
+//!
+//! Her bağlantıda önce "oda doğrulaması" yapılır: iki taraf da oda şifresini bildiğini,
+//! o bağlantının TLS oturumuna bağlı bir kanıtla gösterir. Kanıt tutmazsa bağlantı kapanır.
+//! Şifreyi bilmeyen biri host'un adresini bulsa bile odaya giremez.
+
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use iroh::{
+    Endpoint, EndpointId,
+    endpoint::{Connection, RecvStream, SendStream, presets},
+};
+
+use crate::oda::{OdaAnahtari, Rol};
+
+/// Uygulama protokol kimliği. Sürüm değişince sonu artırılır.
+pub const ALPN: &[u8] = b"ses-yayin/0";
+const KANIT_ETIKETI: &[u8] = b"ses-yayin oda dogrulama v1";
+const EL_SIKISMA_SURESI: Duration = Duration::from_secs(15);
+const MAKS_AD: usize = 64;
+
+/// Kapatma kodları.
+pub mod kod {
+    pub const YANLIS_SIFRE: u32 = 1;
+    pub const PROTOKOL_HATASI: u32 = 2;
+}
+
+/// Bu bilgisayarın ağdaki düğümü.
+#[derive(Clone)]
+pub struct Dugum {
+    endpoint: Endpoint,
+    oda: OdaAnahtari,
+    takma_ad: String,
+}
+
+/// Doğrulanmış bir bağlantı.
+pub struct Eslesme {
+    pub baglanti: Connection,
+    pub karsi_ad: String,
+    gonder: SendStream,
+    al: RecvStream,
+}
+
+impl Dugum {
+    pub async fn baslat(oda: OdaAnahtari, takma_ad: &str) -> Result<Self> {
+        let takma_ad = takma_ad.trim();
+        if takma_ad.is_empty() || takma_ad.len() > MAKS_AD {
+            bail!("takma ad 1-{MAKS_AD} bayt olmalı");
+        }
+        let endpoint = Endpoint::builder(presets::N0)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .context("ağ uç noktası açılamadı")?;
+        Ok(Self {
+            endpoint,
+            oda,
+            takma_ad: takma_ad.to_string(),
+        })
+    }
+
+    pub fn id(&self) -> EndpointId {
+        self.endpoint.id()
+    }
+
+    pub fn oda(&self) -> &OdaAnahtari {
+        &self.oda
+    }
+
+    /// Aktarıcı (relay) sunucusuna bağlanıp internetten ulaşılabilir olana kadar bekler.
+    pub async fn hazir(&self) {
+        self.endpoint.online().await;
+    }
+
+    /// Host'a bağlanır ve oda doğrulamasını yapar.
+    pub async fn baglan(&self, host: EndpointId) -> Result<Eslesme> {
+        let baglanti = self
+            .endpoint
+            .connect(host, ALPN)
+            .await
+            .context("host'a bağlanılamadı")?;
+        tokio::time::timeout(EL_SIKISMA_SURESI, self.el_sikis_baglanan(baglanti))
+            .await
+            .context("el sıkışma zaman aşımı")?
+    }
+
+    /// Sıradaki gelen bağlantıyı kabul edip doğrular. Uç nokta kapanınca `None`.
+    pub async fn kabul_et(&self) -> Option<Result<Eslesme>> {
+        let gelen = self.endpoint.accept().await?;
+        let dugum = self.clone();
+        Some(
+            async move {
+                let baglanti = gelen.await.context("gelen bağlantı kurulamadı")?;
+                tokio::time::timeout(EL_SIKISMA_SURESI, dugum.el_sikis_host(baglanti))
+                    .await
+                    .context("el sıkışma zaman aşımı")?
+            }
+            .await,
+        )
+    }
+
+    pub async fn kapat(&self) {
+        self.endpoint.close().await;
+    }
+
+    async fn el_sikis_baglanan(&self, baglanti: Connection) -> Result<Eslesme> {
+        let oturum = oturum_degeri(&baglanti)?;
+        let (mut gonder, mut al) = baglanti.open_bi().await.context("akış açılamadı")?;
+
+        mesaj_yaz(&mut gonder, &self.oda.kanit(&oturum, Rol::Baglanan), &self.takma_ad).await?;
+
+        let (kanit, karsi_ad) = match mesaj_oku(&mut al).await {
+            Ok(m) => m,
+            Err(e) => {
+                if let Some(neden) = baglanti.close_reason() {
+                    bail!("host bağlantıyı reddetti: {neden}");
+                }
+                return Err(e);
+            }
+        };
+        if !kanit_esit(&kanit, &self.oda.kanit(&oturum, Rol::Host)) {
+            baglanti.close(kod::YANLIS_SIFRE.into(), b"host dogrulanamadi");
+            bail!("host bu odanın şifresini bilmiyor (sahte host?)");
+        }
+        Ok(Eslesme { baglanti, karsi_ad, gonder, al })
+    }
+
+    async fn el_sikis_host(&self, baglanti: Connection) -> Result<Eslesme> {
+        let oturum = oturum_degeri(&baglanti)?;
+        let (mut gonder, mut al) = baglanti.accept_bi().await.context("akış bekleniyordu")?;
+
+        let (kanit, karsi_ad) = match mesaj_oku(&mut al).await {
+            Ok(m) => m,
+            Err(e) => {
+                baglanti.close(kod::PROTOKOL_HATASI.into(), b"protokol hatasi");
+                return Err(e);
+            }
+        };
+        if !kanit_esit(&kanit, &self.oda.kanit(&oturum, Rol::Baglanan)) {
+            baglanti.close(kod::YANLIS_SIFRE.into(), b"yanlis sifre");
+            bail!("yanlış şifreyle bağlanma denemesi: {}", baglanti.remote_id().fmt_short());
+        }
+
+        mesaj_yaz(&mut gonder, &self.oda.kanit(&oturum, Rol::Host), &self.takma_ad).await?;
+        Ok(Eslesme { baglanti, karsi_ad, gonder, al })
+    }
+}
+
+impl Eslesme {
+    pub fn karsi_id(&self) -> EndpointId {
+        self.baglanti.remote_id()
+    }
+
+    /// Uygulama seviyesinde gidiş-dönüş süresi ölçer (karşı taraf `yankila` çalıştırmalı).
+    pub async fn ping(&mut self) -> Result<Duration> {
+        let basla = Instant::now();
+        self.gonder.write_all(&[0x50]).await.context("ping yazılamadı")?;
+        let mut b = [0u8; 1];
+        self.al.read_exact(&mut b).await.context("ping cevabı gelmedi")?;
+        Ok(basla.elapsed())
+    }
+
+    /// Gelen pingleri bağlantı kapanana kadar geri yollar.
+    pub async fn yankila(&mut self) -> Result<()> {
+        let mut b = [0u8; 1];
+        while self.al.read_exact(&mut b).await.is_ok() {
+            self.gonder.write_all(&b).await?;
+        }
+        Ok(())
+    }
+
+    /// Seçili ağ yolu: doğrudan mı, aktarıcı üzerinden mi, ve QUIC'in ölçtüğü RTT.
+    pub fn yol_bilgisi(&self) -> String {
+        let yollar = self.baglanti.paths();
+        match yollar.iter().find(|y| y.is_selected()) {
+            Some(y) => {
+                let tur = if y.is_relay() { "aktarıcı (relay)" } else { "doğrudan P2P" };
+                format!("{tur}, RTT {:.1} ms", y.rtt().as_secs_f64() * 1000.0)
+            }
+            None => "yol yok".to_string(),
+        }
+    }
+}
+
+fn oturum_degeri(baglanti: &Connection) -> Result<[u8; 32]> {
+    let mut cikti = [0u8; 32];
+    baglanti
+        .export_keying_material(&mut cikti, KANIT_ETIKETI, b"")
+        .map_err(|e| anyhow::anyhow!("oturum anahtarı türetilemedi: {e:?}"))?;
+    Ok(cikti)
+}
+
+/// Sabit zamanlı karşılaştırma (blake3::Hash'in eşitliği sabit zamanlıdır).
+fn kanit_esit(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    blake3::Hash::from_bytes(*a) == blake3::Hash::from_bytes(*b)
+}
+
+/// Biçim: [kanıt 32 bayt][ad uzunluğu 1 bayt][ad]
+async fn mesaj_yaz(gonder: &mut SendStream, kanit: &[u8; 32], ad: &str) -> Result<()> {
+    let mut buf = Vec::with_capacity(33 + ad.len());
+    buf.extend_from_slice(kanit);
+    buf.push(ad.len() as u8);
+    buf.extend_from_slice(ad.as_bytes());
+    gonder.write_all(&buf).await.context("el sıkışma yazılamadı")?;
+    Ok(())
+}
+
+async fn mesaj_oku(al: &mut RecvStream) -> Result<([u8; 32], String)> {
+    let mut kanit = [0u8; 32];
+    al.read_exact(&mut kanit).await.context("el sıkışma okunamadı")?;
+    let mut uzunluk = [0u8; 1];
+    al.read_exact(&mut uzunluk).await.context("el sıkışma okunamadı")?;
+    let uzunluk = uzunluk[0] as usize;
+    if uzunluk == 0 || uzunluk > MAKS_AD {
+        bail!("geçersiz ad uzunluğu");
+    }
+    let mut ad = vec![0u8; uzunluk];
+    al.read_exact(&mut ad).await.context("el sıkışma okunamadı")?;
+    let ad = String::from_utf8(ad).context("ad UTF-8 değil")?;
+    Ok((kanit, ad))
+}
