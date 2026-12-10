@@ -1,0 +1,522 @@
+// Ses Yayın — ana pencere.
+// Sayfalar: 0 = giriş, 1 = bağlanıyor, 2 = oda.
+
+import { Button, LineEdit, CheckBox, Slider, ScrollView } from "std-widgets.slint";
+
+export struct Uye {
+    id: string,
+    ad: string,
+    bas-harf: string,
+    host: bool,
+    ben: bool,
+    konusuyor: bool,
+    ses: int,
+    yol: string,
+}
+
+global Renk {
+    out property <color> zemin: #313338;
+    out property <color> kenar: #2b2d31;
+    out property <color> koyu: #1e1f22;
+    out property <color> kart: #232428;
+    out property <color> vurgu: #5865f2;
+    out property <color> yesil: #23a55a;
+    out property <color> kirmizi: #da373c;
+    out property <color> yazi: #f2f3f5;
+    out property <color> soluk: #949ba4;
+}
+
+// Yuvarlak avatar: baş harf, konuşurken yeşil halka.
+component Avatar inherits Rectangle {
+    in property <string> harf;
+    in property <bool> konusuyor;
+    in property <length> boyut: 32px;
+    width: boyut;
+    height: boyut;
+    border-radius: self.width / 2;
+    background: Renk.vurgu;
+    border-width: konusuyor ? 3px : 0px;
+    border-color: Renk.yesil;
+    animate border-width { duration: 80ms; }
+    Text {
+        text: harf;
+        color: white;
+        font-size: boyut * 0.42;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// Küçük yuvarlak simge düğmesi (alt panel).
+component SimgeDugme inherits Rectangle {
+    in property <string> metin;
+    in property <string> ipucu;
+    in property <bool> aktif;     // true = kapalı/uyarı durumu (kırmızı)
+    callback tiklandi;
+    width: 36px;
+    height: 32px;
+    border-radius: 6px;
+    background: dokunma.has-hover ? #3f4147 : transparent;
+    Text {
+        text: metin;
+        font-size: 16px;
+        color: aktif ? Renk.kirmizi : Renk.soluk;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    dokunma := TouchArea {
+        clicked => { root.tiklandi(); }
+    }
+}
+
+// Sağ tık menüsü: kişinin sesi %0-500.
+component SesMenusu inherits PopupWindow {
+    in property <string> ad;
+    in-out property <int> ses: 100;
+    callback degisti(int);
+    width: 260px;
+    height: 132px;
+    close-policy: close-on-click-outside;
+    Rectangle {
+        background: Renk.koyu;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: #3f4147;
+        VerticalLayout {
+            padding: 12px;
+            spacing: 8px;
+            Text { text: ad; color: Renk.yazi; font-weight: 700; font-size: 14px; }
+            HorizontalLayout {
+                Text { text: "Kullanıcı sesi"; color: Renk.soluk; font-size: 12px; }
+                Text {
+                    text: "%" + root.ses;
+                    color: root.ses > 100 ? #f0b232 : Renk.yazi;
+                    horizontal-alignment: right;
+                    font-size: 12px;
+                }
+            }
+            Slider {
+                minimum: 0;
+                maximum: 500;
+                value: root.ses;
+                changed(v) => {
+                    root.ses = Math.round(v);
+                    root.degisti(root.ses);
+                }
+            }
+            Button {
+                text: "Sıfırla (%100)";
+                clicked => {
+                    root.ses = 100;
+                    root.degisti(100);
+                }
+            }
+        }
+    }
+}
+
+// Sol paneldeki üye satırı.
+component UyeSatiri inherits Rectangle {
+    in property <Uye> uye;
+    callback sag-tik(length, length);
+    height: 36px;
+    border-radius: 4px;
+    background: dokunma.has-hover ? #35373c : transparent;
+    HorizontalLayout {
+        padding-left: 28px;
+        padding-right: 8px;
+        spacing: 8px;
+        alignment: start;
+        Avatar {
+            harf: uye.bas-harf;
+            konusuyor: uye.konusuyor;
+            boyut: 24px;
+            y: (parent.height - self.height) / 2;
+        }
+        Text {
+            text: uye.ad;
+            color: uye.konusuyor ? Renk.yazi : Renk.soluk;
+            vertical-alignment: center;
+            font-size: 14px;
+            overflow: elide;
+        }
+        if uye.host: Text {
+            text: "HOST";
+            color: Renk.vurgu;
+            font-size: 10px;
+            font-weight: 700;
+            vertical-alignment: center;
+        }
+        if uye.ses != 100: Text {
+            text: "%" + uye.ses;
+            color: uye.ses == 0 ? Renk.kirmizi : #f0b232;
+            font-size: 10px;
+            vertical-alignment: center;
+        }
+    }
+    dokunma := TouchArea {
+        pointer-event(e) => {
+            if (e.button == PointerEventButton.right && e.kind == PointerEventKind.up && !uye.ben) {
+                root.sag-tik(self.mouse-x, self.mouse-y);
+            }
+        }
+    }
+}
+
+// Ana alandaki büyük kutucuk.
+component UyeKutusu inherits Rectangle {
+    in property <Uye> uye;
+    callback sag-tik(length, length);
+    border-radius: 8px;
+    background: Renk.koyu;
+    border-width: uye.konusuyor ? 2px : 0px;
+    border-color: Renk.yesil;
+    VerticalLayout {
+        alignment: center;
+        spacing: 10px;
+        HorizontalLayout {
+            alignment: center;
+            Avatar { harf: uye.bas-harf; konusuyor: uye.konusuyor; boyut: 72px; }
+        }
+        Text {
+            text: uye.ad + (uye.ben ? " (sen)" : "");
+            color: Renk.yazi;
+            horizontal-alignment: center;
+            font-size: 14px;
+        }
+        Text {
+            text: uye.yol;
+            color: Renk.soluk;
+            horizontal-alignment: center;
+            font-size: 11px;
+        }
+    }
+    TouchArea {
+        pointer-event(e) => {
+            if (e.button == PointerEventButton.right && e.kind == PointerEventKind.up && !uye.ben) {
+                root.sag-tik(self.mouse-x, self.mouse-y);
+            }
+        }
+    }
+}
+
+component GirisSayfasi inherits Rectangle {
+    in-out property <string> sunucu-adi;
+    in-out property <string> sifre;
+    in-out property <string> takma-ad;
+    in-out property <bool> host-olabilir: true;
+    in property <string> hata;
+    in property <bool> bekliyor;
+    callback katil();
+    pure callback sifre-uret() -> string;
+
+    background: Renk.koyu;
+    Rectangle {
+        width: 440px;
+        height: 470px;
+        background: Renk.zemin;
+        border-radius: 10px;
+        VerticalLayout {
+            padding: 28px;
+            spacing: 10px;
+            Text { text: "Sunucuya katıl"; color: Renk.yazi; font-size: 22px; font-weight: 700; horizontal-alignment: center; }
+            Text {
+                text: "Aynı ad ve şifreyi giren herkes aynı odaya düşer. Odaya ilk giren host olur.";
+                color: Renk.soluk;
+                font-size: 12px;
+                wrap: word-wrap;
+                horizontal-alignment: center;
+            }
+            Rectangle { height: 6px; }
+            Text { text: "SUNUCU ADI"; color: Renk.soluk; font-size: 11px; font-weight: 700; }
+            LineEdit { text <=> root.sunucu-adi; placeholder-text: "ör. bizim oda"; enabled: !root.bekliyor; }
+            Text { text: "ŞİFRE (32 KARAKTER)"; color: Renk.soluk; font-size: 11px; font-weight: 700; }
+            HorizontalLayout {
+                spacing: 6px;
+                LineEdit {
+                    text <=> root.sifre;
+                    placeholder-text: "32 karakter";
+                    enabled: !root.bekliyor;
+                    font-size: 12px;
+                }
+                Button {
+                    text: "Yeni üret";
+                    enabled: !root.bekliyor;
+                    clicked => { root.sifre = root.sifre-uret(); }
+                }
+            }
+            Text {
+                text: root.sifre.character-count + " / 32";
+                color: root.sifre.character-count == 32 ? Renk.yesil : Renk.soluk;
+                font-size: 11px;
+                horizontal-alignment: right;
+            }
+            Text { text: "TAKMA AD"; color: Renk.soluk; font-size: 11px; font-weight: 700; }
+            LineEdit { text <=> root.takma-ad; placeholder-text: "odada görünecek adın"; enabled: !root.bekliyor; }
+            CheckBox {
+                text: "Host olabilirim (oda boşsa sunucu ben olurum)";
+                checked <=> root.host-olabilir;
+                enabled: !root.bekliyor;
+            }
+            if root.hata != "": Text { text: root.hata; color: Renk.kirmizi; font-size: 12px; wrap: word-wrap; }
+            Button {
+                text: root.bekliyor ? "Bağlanılıyor..." : "Katıl";
+                primary: true;
+                enabled: !root.bekliyor
+                    && root.sunucu-adi != ""
+                    && root.takma-ad != ""
+                    && root.sifre.character-count == 32;
+                clicked => { root.katil(); }
+            }
+        }
+    }
+}
+
+component OdaSayfasi inherits Rectangle {
+    in property <string> sunucu-adi;
+    in property <string> sifre;
+    in property <[Uye]> uyeler;
+    in property <string> ben-ad;
+    in property <string> ben-harf;
+    in property <string> durum-metni;
+    in property <[string]> bildirimler;
+    in property <bool> mik-kapali;
+    in property <bool> sagir;
+    callback mik-degistir();
+    callback sagir-degistir();
+    callback ayril();
+    callback ses-ayarla(string, int);
+
+    property <string> menu-id;
+    property <string> menu-ad;
+    property <int> menu-ses: 100;
+    property <length> menu-x;
+    property <length> menu-y;
+    property <bool> davet-acik;
+
+    function menu-ac(u: Uye, x: length, y: length) {
+        root.menu-id = u.id;
+        root.menu-ad = u.ad;
+        root.menu-ses = u.ses;
+        root.menu-x = Math.min(x, root.width - 268px);
+        root.menu-y = Math.min(y, root.height - 140px);
+        menu.show();
+    }
+
+    background: Renk.zemin;
+
+    HorizontalLayout {
+        // Sol: sunucu ve oda listesi
+        Rectangle {
+            width: 250px;
+            background: Renk.kenar;
+            VerticalLayout {
+                Rectangle {
+                    height: 48px;
+                    border-width: 0px;
+                    HorizontalLayout {
+                        padding-left: 16px;
+                        padding-right: 8px;
+                        Text { text: root.sunucu-adi; color: Renk.yazi; font-weight: 700; font-size: 15px; vertical-alignment: center; overflow: elide; }
+                        SimgeDugme {
+                            metin: "🔗";
+                            y: (parent.height - self.height) / 2;
+                            tiklandi => { root.davet-acik = !root.davet-acik; }
+                        }
+                    }
+                }
+                Rectangle { height: 1px; background: Renk.koyu; }
+                if root.davet-acik: Rectangle {
+                    background: Renk.koyu;
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 4px;
+                        Text { text: "Davet: bu ad ve şifreyi paylaş"; color: Renk.soluk; font-size: 11px; }
+                        LineEdit { text: root.sunucu-adi; read-only: true; font-size: 11px; }
+                        LineEdit { text: root.sifre; read-only: true; font-size: 11px; }
+                    }
+                }
+                HorizontalLayout {
+                    padding-left: 16px;
+                    height: 36px;
+                    Text {
+                        text: "SESLİ ODA";
+                        color: Renk.soluk;
+                        font-size: 11px;
+                        font-weight: 700;
+                        vertical-alignment: bottom;
+                    }
+                }
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    padding-top: 4px;
+                    Rectangle {
+                        height: 34px;
+                        border-radius: 4px;
+                        background: #404249;
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            spacing: 6px;
+                            alignment: start;
+                            Text { text: "🔊"; vertical-alignment: center; color: Renk.soluk; }
+                            Text { text: "Genel"; color: Renk.yazi; vertical-alignment: center; font-size: 14px; }
+                        }
+                    }
+                }
+                ScrollView {
+                    VerticalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        alignment: start;
+                        for u in root.uyeler: UyeSatiri {
+                            uye: u;
+                            sag-tik(x, y) => { root.menu-ac(u, self.absolute-position.x - root.absolute-position.x + x, self.absolute-position.y - root.absolute-position.y + y); }
+                        }
+                    }
+                }
+                // Alt panel: ben + mik/sağır/ayrıl
+                Rectangle {
+                    height: 56px;
+                    background: #232428;
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 6px;
+                        spacing: 6px;
+                        Avatar {
+                            harf: root.ben-harf;
+                            boyut: 32px;
+                            y: (parent.height - self.height) / 2;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Text { text: root.ben-ad; color: Renk.yazi; font-size: 13px; font-weight: 700; overflow: elide; }
+                            Text { text: "Ses bağlı"; color: Renk.yesil; font-size: 11px; }
+                        }
+                        SimgeDugme {
+                            metin: root.mik-kapali ? "🔇" : "🎤";
+                            aktif: root.mik-kapali;
+                            y: (parent.height - self.height) / 2;
+                            tiklandi => { root.mik-degistir(); }
+                        }
+                        SimgeDugme {
+                            metin: root.sagir ? "🔈" : "🎧";
+                            aktif: root.sagir;
+                            y: (parent.height - self.height) / 2;
+                            tiklandi => { root.sagir-degistir(); }
+                        }
+                        SimgeDugme {
+                            metin: "📞";
+                            aktif: true;
+                            y: (parent.height - self.height) / 2;
+                            tiklandi => { root.ayril(); }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Sağ: oda görünümü
+        VerticalLayout {
+            Rectangle {
+                height: 48px;
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    spacing: 8px;
+                    Text { text: "🔊 Genel"; color: Renk.yazi; font-weight: 700; font-size: 15px; vertical-alignment: center; }
+                    Text { text: root.durum-metni; color: Renk.soluk; font-size: 12px; vertical-alignment: center; horizontal-alignment: right; }
+                }
+            }
+            Rectangle { height: 1px; background: Renk.koyu; }
+            ScrollView {
+                // Kutucuk ızgarası: genişliğe göre sütun sayısı
+                property <int> sutun: Math.max(1, Math.floor((self.visible-width - 16px) / 236px));
+                property <length> kutu-g: (self.visible-width - 16px - (sutun - 1) * 12px) / sutun;
+                content-height:Math.ceil(root.uyeler.length / sutun) * 192px + 16px;
+                for u[i] in root.uyeler: UyeKutusu {
+                    uye: u;
+                    x: 8px + Math.mod(i, sutun) * (kutu-g + 12px);
+                    y: 8px + Math.floor(i / sutun) * 192px;
+                    width: kutu-g;
+                    height: 180px;
+                    sag-tik(x, y) => { root.menu-ac(u, self.absolute-position.x - root.absolute-position.x + x, self.absolute-position.y - root.absolute-position.y + y); }
+                }
+            }
+            // Bildirimler (son birkaç olay)
+            Rectangle {
+                height: 28px * Math.min(root.bildirimler.length, 3) + (root.bildirimler.length > 0 ? 8px : 0px);
+                VerticalLayout {
+                    padding-left: 16px;
+                    padding-bottom: 8px;
+                    for b in root.bildirimler: Text { text: b; color: Renk.soluk; font-size: 12px; height: 28px; vertical-alignment: center; }
+                }
+            }
+        }
+    }
+
+    menu := SesMenusu {
+        x: root.menu-x;
+        y: root.menu-y;
+        ad: root.menu-ad;
+        ses: root.menu-ses;
+        degisti(v) => { root.ses-ayarla(root.menu-id, v); }
+    }
+}
+
+export component AnaPencere inherits Window {
+    title: "Ses Yayın";
+    preferred-width: 1100px;
+    preferred-height: 700px;
+    min-width: 760px;
+    min-height: 520px;
+    background: Renk.koyu;
+    default-font-size: 14px;
+
+    in-out property <int> sayfa: 0;
+    in-out property <string> sunucu-adi;
+    in-out property <string> sifre;
+    in-out property <string> takma-ad;
+    in-out property <bool> host-olabilir: true;
+    in-out property <string> hata;
+    in-out property <[Uye]> uyeler;
+    in-out property <string> durum-metni;
+    in-out property <string> ben-harf;
+    in-out property <[string]> bildirimler;
+    in-out property <bool> mik-kapali;
+    in-out property <bool> sagir;
+
+    callback katil();
+    pure callback sifre-uret() -> string;
+    callback mik-degistir();
+    callback sagir-degistir();
+    callback ayril();
+    callback ses-ayarla(string, int);
+
+    if root.sayfa < 2: GirisSayfasi {
+        sunucu-adi <=> root.sunucu-adi;
+        sifre <=> root.sifre;
+        takma-ad <=> root.takma-ad;
+        host-olabilir <=> root.host-olabilir;
+        hata: root.hata;
+        bekliyor: root.sayfa == 1;
+        katil => { root.katil(); }
+        sifre-uret => { return root.sifre-uret(); }
+    }
+    if root.sayfa == 2: OdaSayfasi {
+        sunucu-adi: root.sunucu-adi;
+        sifre: root.sifre;
+        uyeler: root.uyeler;
+        ben-ad: root.takma-ad;
+        ben-harf: root.ben-harf;
+        durum-metni: root.durum-metni;
+        bildirimler: root.bildirimler;
+        mik-kapali: root.mik-kapali;
+        sagir: root.sagir;
+        mik-degistir => { root.mik-degistir(); }
+        sagir-degistir => { root.sagir-degistir(); }
+        ayril => { root.ayril(); }
+        ses-ayarla(id, v) => { root.ses-ayarla(id, v); }
+    }
+}

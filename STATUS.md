@@ -30,6 +30,11 @@ sesli oda + ekran paylaşımı uygulaması. Sunucuya katılım: isim + 32 karakt
   - `oturum.rs`: odaya katıl/host ol, üye listesi (JSON kontrol mesajları), ≤8 kişide üyeler arası doğrudan
     bağlantı, 9+ kişide host üzerinden iletim, sahte kaynaklı ses paketi reddi, host ping
 - `crates/test-cli` — deneme aracı
+- `crates/uygulama` — masaüstü uygulaması (`ses-yayin.exe`), Slint yazılım çizici
+  - `ui/ana.slint`: giriş ekranı, Discord benzeri oda (sol üye listesi, kutucuklar, konuşma halkası,
+    davet 🔗, alt panel mik/sağır/ayrıl), sağ tık → ses %0-500 kaydırıcı
+  - `src/main.rs`: tokio (2 iş parçacığı) + 120 ms'de bir durum okuma, sadece değişen satır güncellenir
+  - Test kancaları: `SES_YAYIN_OTOMATIK="ad|sifre|takma"` otomatik katılım, `SES_YAYIN_GORUNTU=<klasör>` ekran görüntüsü (BMP)
 - Not: libopus derlemesi için `.cargo/config.toml` içinde VS Build Tools'un CMake yolu tanımlı.
 
 ## Faz 1 durumu: TAMAM (tek bilgisayarda doğrulandı, 2026-12-10)
@@ -55,10 +60,20 @@ cargo run --release -p test-cli -- ses-oz-test --kisi 3
 cargo run --release -p test-cli -- oz-test
 ```
 
+## Faz 3 durumu: TAMAM (2026-12-10)
+- İki uygulama penceresi aynı bilgisayarda otomatik katıldı: host misafiri, misafir host'u gördü,
+  doğrudan P2P, bildirimler çalışıyor (ekran görüntüleriyle doğrulandı).
+- Ölçüm (sürüm derlemesi, odada, 2 kişi): RAM ~46 MB (özel bellek 14 MB), boşta CPU ~%0,05.
+  OpenGL çiziciyle giriş ekranı 76 MB idi → yazılım çiziciye geçildi.
+- **Doğrulanmadı:** sağ tık ses menüsü ve mik/sağır düğmeleri gözle denenmedi (fareyle test edilmeli).
+- Eksik: kişi başı ses ayarı ve son girilen ad/takma ad kalıcı kaydedilmiyor.
+
+Çalıştırma: `cargo run --release -p uygulama` (exe: `target\release\ses-yayin.exe`)
+
 ## Sıradaki adım
-1. Kullanıcı: `cihazlar` ile mikrofonu doğrula; iki bilgisayar arasında `katil` ile sesli dene.
-2. Faz 3: Slint arayüzü (Discord benzeri oda ekranı, sağ tık → ses %0-500 kaydırıcı).
-3. Faz 4: host devri + aynı anda iki host yarışı.
+1. Kullanıcı: uygulamayı açıp sağ tık menüsünü ve mikrofonu dene; iki bilgisayar arasında dene.
+2. Faz 4: host devri (host çıkınca listedeki biri devralır) + aynı anda iki host yarışı.
+3. Faz 5: ekran paylaşımı.
 
 ## Bilinen eksikler / sonra
 - Aynı anda iki kişi host olursa yarış durumu (Faz 4'te çözülecek).

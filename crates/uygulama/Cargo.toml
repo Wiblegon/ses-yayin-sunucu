@@ -1,0 +1,23 @@
+[package]
+name = "uygulama"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Ses Yayin masaustu uygulamasi (Slint arayuzu)"
+
+[[bin]]
+name = "ses-yayin"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+cekirdek = { version = "0.1.0", path = "../cekirdek" }
+iroh = "1.6.0"
+# Yazılım çizici: OpenGL'e göre boşta ~50 MB daha az RAM, sadece değişen bölgeyi çizer.
+# Ekran paylaşımı izleme (Faz 5) gerekirse GPU çiziciye dönülebilir.
+slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[build-dependencies]
+slint-build = "1.19.1"
