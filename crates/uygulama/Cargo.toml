@@ -15,11 +15,17 @@ cekirdek = { version = "0.1.0", path = "../cekirdek" }
 goruntu = { path = "../goruntu" }
 iroh = "1.6.0"
 rfd = { version = "0.18", default-features = false }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 # Yazılım çizici: OpenGL'e göre boşta ~50 MB daha az RAM, sadece değişen bölgeyi çizer.
 # Ekran paylaşımı izleme (Faz 5) gerekirse GPU çiziciye dönülebilir.
 slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [build-dependencies]
 slint-build = "1.19.1"
+
+[target."cfg(windows)".dependencies]
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }

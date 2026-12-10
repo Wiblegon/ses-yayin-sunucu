@@ -18,7 +18,7 @@ pub async fn calistir(coz: &str, fps: u32, sure: u64, izleyici: usize) -> Result
     let katil = |takma: String| {
         let (ad, sifre) = (ad.clone(), sifre.clone());
         async move {
-            OdaOturumu::katil(KatilmaAyari { ad, sifre, takma_ad: takma, host_olabilir: true, ses_aygitlari: false, dosya_alimi: false, dosya_klasoru: cekirdek::oturum::varsayilan_dosya_klasoru() })
+            OdaOturumu::katil(KatilmaAyari { ad, sifre, takma_ad: takma, host_olabilir: true, ses_aygitlari: false, dosya_alimi: false, dosya_klasoru: cekirdek::oturum::varsayilan_dosya_klasoru(), kimlik: None })
                 .await
         }
     };

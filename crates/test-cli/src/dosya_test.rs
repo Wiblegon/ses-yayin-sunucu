@@ -34,6 +34,7 @@ async fn senaryolar(mb: u64, kok: &Path, gelen_a: &Path, gelen_b: &Path) -> Resu
         ses_aygitlari: false,
         dosya_alimi: alim,
         dosya_klasoru: klasor.to_path_buf(),
+        kimlik: None,
     };
     println!("== Oda kuruluyor");
     let a = OdaOturumu::katil(ayar("A", false, gelen_a)).await?;

@@ -140,11 +140,24 @@ Uygulama test kancaları: `SES_YAYIN_OTOMATIK_YAYIN=1` (odaya girince 1. ekranı
 - Uygulama test kancaları: `SES_YAYIN_DOSYA_ALIMI=1`, `SES_YAYIN_DOSYA_KLASORU=<klasör>`,
   `SES_YAYIN_TEST_DOSYA=<dosya>` + `SES_YAYIN_OTOMATIK_GONDER=1`, `SES_YAYIN_OTOMATIK_KABUL=<sn>`.
 
+## Kalıcı ayarlar: TAMAM (2026-12-10)
+- `crates/uygulama/src/ayarlar.rs`, dosyalar: `%APPDATA%\ses-yayin\ayarlar.json`, `kimlik.bin`, `kilit`.
+- Saklananlar: sunucu adı, takma ad, oda şifresi ("Şifreyi hatırla" açıksa), host olabilirim, dosya alımı,
+  gelen dosya klasörü (odada "📁 … Değiştir"), son yayın çözünürlüğü/fps/kaynak türü, kişi başı ses (%100 olanlar hariç).
+- Şifre ve kimlik Windows DPAPI ile kullanıcı hesabına bağlı şifreli (başka bilgisayara kopyalanınca açılmaz).
+- Kalıcı kimlik: her açılışta aynı EndpointId → kişi sesleri kişiye göre hatırlanır (odaya gelince otomatik uygulanır).
+- Aynı anda ikinci pencere açılırsa: ayarları okur ama yazmaz, geçici kimlik kullanır (aynı kimlikle iki kişi olmasın).
+- Yazma güvenli (geçici dosya + yerine taşıma); ses kaydırıcısı değişiklikleri saniyede en fazla bir kez yazılır.
+- Doğrulandı: iki açılışlı test (alanlar dolu geldi, şifre çözüldü, kimlikler aynı, %250 ses otomatik uygulandı),
+  ikinci pencere ayrı kimlik aldı ve dosyayı değiştirmedi. **Klasör seçme penceresi fareyle denenmedi.**
+- Test kancaları: `SES_YAYIN_AYAR_KLASORU=<klasör>`, `SES_YAYIN_OTOMATIK=kayitli`, `SES_YAYIN_TEST_SES=<yüzde>`,
+  `SES_YAYIN_DURUM_DOSYASI=<dosya>`.
+
 ## Sıradaki adım
-1. Kullanıcı: uygulamayı fareyle dene (sağ tık menüsü, mik/sağır, host kutusu, ekran paylaşımı, dosya gönder/kabul);
-   iki bilgisayar arasında dene.
-2. Sonraki iş seçenekleri: kalıcı ayarlar (ad, takma ad, kişi sesleri, dosya klasörü), yankı giderme/gürültü bastırma,
-   yayına sistem sesi, sanal LAN (oyun), yazılı sohbet, Linux.
+1. Kullanıcı: uygulamayı fareyle dene (sağ tık menüsü, mik/sağır, host kutusu, ekran paylaşımı, dosya gönder/kabul,
+   klasör değiştir); iki bilgisayar arasında dene.
+2. Sonraki iş seçenekleri: yankı giderme/gürültü bastırma, mikrofon/hoparlör seçimi, yayına sistem sesi,
+   sanal LAN (oyun), yazılı sohbet, Linux.
 
 ## Bilinen eksikler / sonra
 - Yayın: sesi (sistem sesi) henüz paylaşılmıyor; izleyici tarafı yazılım çözücü (4K'da ağır olabilir → ileride

@@ -48,6 +48,11 @@ pub struct Eslesme {
 
 impl Dugum {
     pub async fn baslat(oda: OdaAnahtari, takma_ad: &str) -> Result<Self> {
+        Self::baslat_kimlikle(oda, takma_ad, None).await
+    }
+
+    /// `kimlik` verilirse her açılışta aynı kimlikle (EndpointId) çıkılır; yoksa rastgele.
+    pub async fn baslat_kimlikle(oda: OdaAnahtari, takma_ad: &str, kimlik: Option<iroh::SecretKey>) -> Result<Self> {
         let takma_ad = takma_ad.trim();
         if takma_ad.is_empty() || takma_ad.len() > MAKS_AD {
             bail!("takma ad 1-{MAKS_AD} bayt olmalı");
@@ -58,9 +63,11 @@ impl Dugum {
             .keep_alive_interval(CANLILIK_ARALIGI)
             .default_path_keep_alive_interval(CANLILIK_ARALIGI)
             .build();
-        let endpoint = Endpoint::builder(presets::N0)
-            .transport_config(tasima)
-            .alpns(vec![ALPN.to_vec()])
+        let mut kurucu = Endpoint::builder(presets::N0).transport_config(tasima).alpns(vec![ALPN.to_vec()]);
+        if let Some(k) = kimlik {
+            kurucu = kurucu.secret_key(k);
+        }
+        let endpoint = kurucu
             .bind()
             .await
             .context("ağ uç noktası açılamadı")?;

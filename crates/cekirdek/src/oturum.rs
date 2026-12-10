@@ -134,6 +134,8 @@ pub struct KatilmaAyari {
     pub dosya_alimi: bool,
     /// Gelen dosyaların kaydedileceği klasör.
     pub dosya_klasoru: PathBuf,
+    /// Kalıcı kimlik (gizli anahtar). `None`: her açılışta yeni kimlik.
+    pub kimlik: Option<[u8; 32]>,
 }
 
 /// Varsayılan indirme klasörü: `<kullanıcı>\Downloads\Ses Yayin`.
@@ -186,7 +188,7 @@ struct Ic {
     ayriliyor: AtomicBool,
     yayinci: Mutex<Option<Arc<Yayinci>>>,
     aktarimlar: Arc<Aktarimlar>,
-    dosya_klasoru: PathBuf,
+    dosya_klasoru: Mutex<PathBuf>,
 }
 
 pub struct OdaOturumu {
@@ -201,7 +203,8 @@ impl OdaOturumu {
     /// Host yoksa ve host olamıyorsam, biri host olana kadar bekler.
     pub async fn katil(ayar: KatilmaAyari) -> Result<Self> {
         let oda = OdaAnahtari::turet(&ayar.ad, &ayar.sifre)?;
-        let dugum = Dugum::baslat(oda.clone(), &ayar.takma_ad).await?;
+        let kimlik = ayar.kimlik.map(|b| iroh::SecretKey::from_bytes(&b));
+        let dugum = Dugum::baslat_kimlikle(oda.clone(), &ayar.takma_ad, kimlik).await?;
         dugum.hazir().await;
         let motor = SesMotoru::yeni(&dugum.id())?;
         let (olay, _) = broadcast::channel(256);
@@ -230,7 +233,7 @@ impl OdaOturumu {
             ayriliyor: AtomicBool::new(false),
             yayinci: Mutex::new(None),
             aktarimlar: Arc::new(Aktarimlar::default()),
-            dosya_klasoru: ayar.dosya_klasoru,
+            dosya_klasoru: Mutex::new(ayar.dosya_klasoru),
         });
 
         ic.gorev(kabul_dongusu(ic.clone()));
@@ -421,8 +424,13 @@ impl OdaOturumu {
         }
     }
 
-    pub fn dosya_klasoru(&self) -> &std::path::Path {
-        &self.ic.dosya_klasoru
+    pub fn dosya_klasoru(&self) -> PathBuf {
+        self.ic.dosya_klasoru.lock().expect("kilit").clone()
+    }
+
+    /// Bundan sonra gelen dosyalar bu klasöre kaydedilir.
+    pub fn dosya_klasoru_ayarla(&self, klasor: PathBuf) {
+        *self.ic.dosya_klasoru.lock().expect("kilit") = klasor;
     }
 
     /// Bir üyeye dosya gönderir (arka planda). Aktarımın kimliğini döndürür.
@@ -971,7 +979,7 @@ async fn akis_kabul(ic: Arc<Ic>, conn: Connection) {
                     let ad = ic.ad_bul(&id);
                     let ayar = AlimAyari {
                         acik: ic.durum.lock().expect("kilit").ben_dosya_alir,
-                        klasor: ic.dosya_klasoru.clone(),
+                        klasor: ic.dosya_klasoru.lock().expect("kilit").clone(),
                     };
                     let ic2 = ic.clone();
                     dosya::al(ic.aktarimlar.clone(), id, ad.clone(), teklif, ayar, gonder, al, move |a| {

@@ -7119,10 +7119,14 @@ dependencies = [
  "goruntu",
  "iroh",
  "rfd",
+ "serde",
+ "serde_json",
  "slint",
  "slint-build",
  "tokio",
+ "tracing",
  "tracing-subscriber",
+ "windows",
 ]
 
 [[package]]

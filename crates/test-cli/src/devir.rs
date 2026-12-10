@@ -44,6 +44,7 @@ async fn katil(oda: &(String, String), takma: &str, olabilir: bool) -> Result<Od
         ses_aygitlari: false,
         dosya_alimi: false,
         dosya_klasoru: cekirdek::oturum::varsayilan_dosya_klasoru(),
+        kimlik: None,
     })
     .await?;
     println!(

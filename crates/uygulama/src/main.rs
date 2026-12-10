@@ -17,6 +17,17 @@ use slint::{Image, Model, ModelRc, Rgb8Pixel, SharedPixelBuffer, SharedString, T
 
 slint::include_modules!();
 
+mod ayarlar;
+type DepoYuvasi = Rc<RefCell<ayarlar::Depo>>;
+
+/// Gelen dosya klasörü: test değişkeni > kayıtlı seçim > İndirilenler\Ses Yayin.
+fn etkin_klasor(depo: &ayarlar::Depo) -> std::path::PathBuf {
+    std::env::var_os("SES_YAYIN_DOSYA_KLASORU")
+        .map(std::path::PathBuf::from)
+        .or_else(|| depo.ayarlar.dosya_klasoru.clone())
+        .unwrap_or_else(cekirdek::oturum::varsayilan_dosya_klasoru)
+}
+
 /// Benim ekran paylaşımım (sadece paylaşırken var; yokken hiçbir kaynak kullanmaz).
 struct YayinDurumu {
     goruntu: Yayin,
@@ -71,28 +82,69 @@ fn main() -> anyhow::Result<()> {
 
     ui.on_sifre_uret(|| sifre_uret().into());
 
+    // Kalıcı ayarları yükle ve alanlara yaz.
+    let depo: DepoYuvasi = Rc::new(RefCell::new(ayarlar::Depo::ac()));
+    {
+        let d = depo.borrow();
+        let a = &d.ayarlar;
+        ui.set_sunucu_adi(a.sunucu_adi.clone().into());
+        ui.set_takma_ad(a.takma_ad.clone().into());
+        ui.set_sifreyi_hatirla(a.sifreyi_hatirla);
+        if a.sifreyi_hatirla {
+            if let Some(s) = a.sifre() {
+                ui.set_sifre(s.into());
+            }
+        }
+        ui.set_host_olabilir(a.host_olabilir);
+        ui.set_dosya_alimi(a.dosya_alimi);
+        ui.set_dosya_klasoru(etkin_klasor(&d).display().to_string().into());
+        if Cozunurluk::addan(&a.cozunurluk).is_some() {
+            ui.set_cozunurluk(a.cozunurluk.clone().into());
+        }
+        if goruntu::FPS_SECENEKLERI.iter().any(|f| f.to_string() == a.fps) {
+            ui.set_fps(a.fps.clone().into());
+        }
+        ui.set_kaynak_modu(a.kaynak_modu.clamp(0, 1));
+        if !d.yazabilir() {
+            tracing::warn!("başka bir pencere açık: bu pencere ayarları kaydetmez, geçici kimlik kullanır");
+        }
+    }
+    // Kişi sesleri sürükleme sırasında çok sık değişir: toplu kaydet.
+    let kaydet_bekliyor = Rc::new(std::cell::Cell::new(false));
+    // Bu oturumda kayıtlı sesi uygulanmış kişiler.
+    let ses_uygulanan: Rc<RefCell<std::collections::HashSet<String>>> = Rc::default();
+
     // Katıl
     {
         let zayif = ui.as_weak();
         let oturum = oturum.clone();
         let rt = rt.handle().clone();
+        let depo = depo.clone();
         ui.on_katil(move || {
             let Some(ui) = zayif.upgrade() else { return };
             ui.set_hata("".into());
             ui.set_sayfa(1);
             let takma_ad = ui.get_takma_ad().trim().to_string();
             ui.set_ben_harf(bas_harf(&takma_ad).into());
+            let sifre = ui.get_sifre().trim().to_string();
+            let mut d = depo.borrow_mut();
+            d.ayarlar.sunucu_adi = ui.get_sunucu_adi().trim().to_string();
+            d.ayarlar.takma_ad = takma_ad.clone();
+            d.ayarlar.host_olabilir = ui.get_host_olabilir();
+            d.ayarlar.sifreyi_hatirla = ui.get_sifreyi_hatirla();
+            d.ayarlar.sifre_ayarla(if ui.get_sifreyi_hatirla() { Some(&sifre) } else { None });
+            d.kaydet();
             let ayar = KatilmaAyari {
                 ad: ui.get_sunucu_adi().to_string(),
-                sifre: ui.get_sifre().trim().to_string(),
+                sifre,
                 takma_ad,
                 host_olabilir: ui.get_host_olabilir(),
                 ses_aygitlari: true,
                 dosya_alimi: ui.get_dosya_alimi(),
-                dosya_klasoru: std::env::var_os("SES_YAYIN_DOSYA_KLASORU")
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(cekirdek::oturum::varsayilan_dosya_klasoru),
+                dosya_klasoru: etkin_klasor(&d),
+                kimlik: d.kimlik,
             };
+            drop(d);
             let zayif = zayif.clone();
             let oturum = oturum.clone();
             let rt2 = rt.clone();
@@ -175,20 +227,60 @@ fn main() -> anyhow::Result<()> {
     // Host olabilenler listesine kendini ekle/çıkar (odadayken)
     {
         let oturum = oturum.clone();
+        let depo = depo.clone();
         ui.on_host_olabilir_degistir(move |olabilir| {
             if let Some(o) = oturum.lock().expect("kilit").as_ref() {
                 o.host_olabilir_ayarla(olabilir);
             }
+            let mut d = depo.borrow_mut();
+            d.ayarlar.host_olabilir = olabilir;
+            d.kaydet();
         });
     }
 
-    // Sağ tık → ses %0-500
+    // Sağ tık → ses %0-500 (kişiye göre hatırlanır)
     {
         let oturum = oturum.clone();
-        ui.on_ses_ayarla(move |id, yuzde| {
-            let Ok(id) = id.parse::<iroh::EndpointId>() else { return };
+        let depo = depo.clone();
+        let kaydet_bekliyor = kaydet_bekliyor.clone();
+        ui.on_ses_ayarla(move |id_metin, yuzde| {
+            let Ok(id) = id_metin.parse::<iroh::EndpointId>() else { return };
+            let yuzde = yuzde.clamp(0, 500) as u16;
             if let Some(o) = oturum.lock().expect("kilit").as_ref() {
-                o.ses_ayarla(&id, yuzde.clamp(0, 500) as u16);
+                o.ses_ayarla(&id, yuzde);
+            }
+            depo.borrow_mut().ayarlar.kisi_sesi_ayarla(&id_metin, yuzde);
+            kaydet_bekliyor.set(true);
+        });
+    }
+
+    // Gelen dosya klasörü seçimi
+    {
+        let zayif = ui.as_weak();
+        ui.on_klasor_degistir(move || {
+            let zayif = zayif.clone();
+            std::thread::spawn(move || {
+                if let Some(k) = rfd::FileDialog::new().set_title("Gelen dosyaların kaydedileceği klasör").pick_folder() {
+                    let k = k.display().to_string();
+                    let _ = zayif.upgrade_in_event_loop(move |ui| ui.invoke_klasor_secildi(k.into()));
+                }
+            });
+        });
+    }
+    {
+        let zayif = ui.as_weak();
+        let oturum = oturum.clone();
+        let depo = depo.clone();
+        ui.on_klasor_secildi(move |k| {
+            let yol = std::path::PathBuf::from(k.as_str());
+            if let Some(o) = oturum.lock().expect("kilit").as_ref() {
+                o.dosya_klasoru_ayarla(yol.clone());
+            }
+            let mut d = depo.borrow_mut();
+            d.ayarlar.dosya_klasoru = Some(yol);
+            d.kaydet();
+            if let Some(ui) = zayif.upgrade() {
+                ui.set_dosya_klasoru(etkin_klasor(&d).display().to_string().into());
             }
         });
     }
@@ -198,10 +290,14 @@ fn main() -> anyhow::Result<()> {
     ui.set_aktarimlar(ModelRc::from(aktarimlar.clone()));
     {
         let oturum = oturum.clone();
+        let depo = depo.clone();
         ui.on_dosya_alimi_degistir(move |acik| {
             if let Some(o) = oturum.lock().expect("kilit").as_ref() {
                 o.dosya_alimi_ayarla(acik);
             }
+            let mut d = depo.borrow_mut();
+            d.ayarlar.dosya_alimi = acik;
+            d.kaydet();
         });
     }
     {
@@ -301,6 +397,7 @@ fn main() -> anyhow::Result<()> {
         let kaynaklar = kaynaklar.clone();
         let oturum = oturum.clone();
         let yayin = yayin.clone();
+        let depo = depo.clone();
         ui.on_yayin_baslat(move || {
             let Some(ui) = zayif.upgrade() else { return };
             let k = kaynaklar.borrow();
@@ -318,6 +415,13 @@ fn main() -> anyhow::Result<()> {
                 cozunurluk: Cozunurluk::addan(&ui.get_cozunurluk()).unwrap_or(Cozunurluk::K2),
                 fps: ui.get_fps().parse().unwrap_or(60),
             };
+            {
+                let mut d = depo.borrow_mut();
+                d.ayarlar.cozunurluk = ui.get_cozunurluk().to_string();
+                d.ayarlar.fps = ui.get_fps().to_string();
+                d.ayarlar.kaynak_modu = ui.get_kaynak_modu();
+                d.kaydet();
+            }
             ui.set_yayin_durumu("Başlatılıyor...".into());
             let (zayif, oturum, yayin) = (zayif.clone(), oturum.clone(), yayin.clone());
             // Yakalama/kodlayıcı açılışı birkaç yüz ms sürer: arayüzü bekletme.
@@ -402,8 +506,10 @@ fn main() -> anyhow::Result<()> {
         let izleme = izleme.clone();
         let nesil = izleme_nesli.clone();
         let aktarimlar = aktarimlar.clone();
+        let ses_uygulanan = ses_uygulanan.clone();
         ui.on_ayril(move || {
             aktarimlar.set_vec(Vec::new());
+            ses_uygulanan.borrow_mut().clear();
             yayini_durdur(&yayin);
             nesil.fetch_add(1, Ordering::SeqCst);
             if let Some(ui) = zayif.upgrade() {
@@ -431,6 +537,8 @@ fn main() -> anyhow::Result<()> {
         let oturum = oturum.clone();
         let uyeler = uyeler.clone();
         let yayin = yayin.clone();
+        let depo = depo.clone();
+        let ses_uygulanan = ses_uygulanan.clone();
         zamanlayici.start(TimerMode::Repeated, YENILEME, move || {
             let Some(ui) = zayif.upgrade() else { return };
             if ui.get_sayfa() != 2 {
@@ -438,6 +546,21 @@ fn main() -> anyhow::Result<()> {
             }
             let kilit = oturum.lock().expect("kilit");
             let Some(o) = kilit.as_ref() else { return };
+            // Odaya yeni gelen kişiye, daha önce ayarladığım sesi uygula.
+            {
+                let d = depo.borrow();
+                let mut uygulanan = ses_uygulanan.borrow_mut();
+                for u in o.uyeler() {
+                    let id = u.id.to_string();
+                    if u.ben || uygulanan.contains(&id) {
+                        continue;
+                    }
+                    if let Some(&y) = d.ayarlar.kisi_sesleri.get(&id) {
+                        o.ses_ayarla(&u.id, y);
+                    }
+                    uygulanan.insert(id);
+                }
+            }
             let yeni: Vec<Uye> = o
                 .uyeler()
                 .into_iter()
@@ -498,11 +621,26 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
+    // Bekleyen ayar değişikliklerini saniyede en fazla bir kez diske yaz.
+    let kaydedici = Timer::default();
+    {
+        let depo = depo.clone();
+        let kaydet_bekliyor = kaydet_bekliyor.clone();
+        kaydedici.start(TimerMode::Repeated, Duration::from_secs(1), move || {
+            if kaydet_bekliyor.replace(false) {
+                depo.borrow().kaydet();
+            }
+        });
+    }
+
     let _test_kancalari = gelistirici::kur(&ui);
 
     ui.run()?;
 
-    // Pencere kapandı: yayını bitir, odadan düzgünce ayrıl.
+    // Pencere kapandı: ayarları yaz, yayını bitir, odadan düzgünce ayrıl.
+    if kaydet_bekliyor.get() {
+        depo.borrow().kaydet();
+    }
     yayini_durdur(&yayin);
     if let Some(i) = izleme.lock().expect("kilit").take() {
         (i.kapat)();
@@ -790,12 +928,16 @@ mod gelistirici {
     pub fn kur(ui: &AnaPencere) -> Vec<Timer> {
         let mut zamanlayicilar = Vec::new();
 
+        // "kayitli": alanlara dokunmadan (kayıtlı ayarlarla) katılır.
         if let Ok(deger) = std::env::var("SES_YAYIN_OTOMATIK") {
             let parca: Vec<&str> = deger.splitn(3, '|').collect();
-            if let [ad, sifre, takma] = parca.as_slice() {
-                ui.set_sunucu_adi((*ad).into());
-                ui.set_sifre((*sifre).into());
-                ui.set_takma_ad((*takma).into());
+            let kayitli = deger == "kayitli";
+            if kayitli || parca.len() == 3 {
+                if let [ad, sifre, takma] = parca.as_slice() {
+                    ui.set_sunucu_adi((*ad).into());
+                    ui.set_sifre((*sifre).into());
+                    ui.set_takma_ad((*takma).into());
+                }
                 let zayif = ui.as_weak();
                 let t = Timer::default();
                 t.start(TimerMode::SingleShot, Duration::from_millis(2500), move || {
@@ -846,6 +988,39 @@ mod gelistirici {
                     basladi = true;
                     ui.invoke_izle(u.id.clone());
                 }
+            });
+            zamanlayicilar.push(t);
+        }
+
+        // SES_YAYIN_TEST_SES=<yüzde>: odadaki ilk diğer kişinin sesini bir kez bu değere ayarlar.
+        // SES_YAYIN_DURUM_DOSYASI=<dosya>: 2 sn'de bir üye listesini (ad, ses, kimlik) yazar.
+        if let Some(y) = std::env::var("SES_YAYIN_TEST_SES").ok().and_then(|s| s.parse::<i32>().ok()) {
+            let zayif = ui.as_weak();
+            let mut yapildi = false;
+            let t = Timer::default();
+            t.start(TimerMode::Repeated, Duration::from_millis(1000), move || {
+                let Some(ui) = zayif.upgrade() else { return };
+                if yapildi || ui.get_sayfa() != 2 {
+                    return;
+                }
+                if let Some(u) = ui.get_uyeler().iter().find(|u| !u.ben) {
+                    yapildi = true;
+                    ui.invoke_ses_ayarla(u.id.clone(), y);
+                }
+            });
+            zamanlayicilar.push(t);
+        }
+        if let Some(dosya) = std::env::var_os("SES_YAYIN_DURUM_DOSYASI") {
+            let zayif = ui.as_weak();
+            let t = Timer::default();
+            t.start(TimerMode::Repeated, Duration::from_millis(2000), move || {
+                let Some(ui) = zayif.upgrade() else { return };
+                let satirlar: String = ui
+                    .get_uyeler()
+                    .iter()
+                    .map(|u| format!("{} ses={} ben={} id={}\n", u.ad, u.ses, u.ben, u.id))
+                    .collect();
+                let _ = std::fs::write(&dosya, satirlar);
             });
             zamanlayicilar.push(t);
         }

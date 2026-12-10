@@ -401,6 +401,7 @@ component GirisSayfasi inherits Rectangle {
     in-out property <string> sifre;
     in-out property <string> takma-ad;
     in-out property <bool> host-olabilir: true;
+    in-out property <bool> sifreyi-hatirla: true;
     in property <string> hata;
     in property <bool> bekliyor;
     callback katil();
@@ -409,7 +410,7 @@ component GirisSayfasi inherits Rectangle {
     background: Renk.koyu;
     Rectangle {
         width: 440px;
-        height: 470px;
+        height: 500px;
         background: Renk.zemin;
         border-radius: 10px;
         VerticalLayout {
@@ -452,6 +453,11 @@ component GirisSayfasi inherits Rectangle {
             CheckBox {
                 text: "Host olabilirim (oda boşsa sunucu ben olurum)";
                 checked <=> root.host-olabilir;
+                enabled: !root.bekliyor;
+            }
+            CheckBox {
+                text: "Şifreyi hatırla (bu bilgisayarda, şifreli saklanır)";
+                checked <=> root.sifreyi-hatirla;
                 enabled: !root.bekliyor;
             }
             if root.hata != "": Text { text: root.hata; color: Renk.kirmizi; font-size: 12px; wrap: word-wrap; }
@@ -609,6 +615,8 @@ component OdaSayfasi inherits Rectangle {
     // Dosya paylaşımı
     in property <[Aktarim]> aktarimlar;
     in-out property <bool> dosya-alimi;
+    in property <string> dosya-klasoru;
+    callback klasor-degistir();
     callback dosya-alimi-degistir(bool);
     callback dosya-gonder(string);
     callback aktarim-karar(string, bool);
@@ -765,6 +773,23 @@ component OdaSayfasi inherits Rectangle {
                                 color: Renk.soluk;
                                 font-size: 11px;
                                 wrap: word-wrap;
+                            }
+                        }
+                        if root.dosya-alimi: HorizontalLayout {
+                            padding-left: 16px;
+                            padding-right: 8px;
+                            padding-top: 4px;
+                            spacing: 6px;
+                            Text {
+                                text: "📁 " + root.dosya-klasoru;
+                                color: Renk.soluk;
+                                font-size: 11px;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                            KucukDugme {
+                                metin: "Değiştir";
+                                tiklandi => { root.klasor-degistir(); }
                             }
                         }
                     }
@@ -958,8 +983,12 @@ export component AnaPencere inherits Window {
     in-out property <bool> paylasim-acik;
     in-out property <[Aktarim]> aktarimlar;
     in-out property <bool> dosya-alimi: false;
+    in-out property <bool> sifreyi-hatirla: true;
+    in-out property <string> dosya-klasoru;
 
     callback katil();
+    callback klasor-degistir();
+    callback klasor-secildi(string);
     pure callback sifre-uret() -> string;
     callback mik-degistir();
     callback sagir-degistir();
@@ -984,6 +1013,7 @@ export component AnaPencere inherits Window {
         sifre <=> root.sifre;
         takma-ad <=> root.takma-ad;
         host-olabilir <=> root.host-olabilir;
+        sifreyi-hatirla <=> root.sifreyi-hatirla;
         hata: root.hata;
         bekliyor: root.sayfa == 1;
         katil => { root.katil(); }
@@ -1027,6 +1057,8 @@ export component AnaPencere inherits Window {
         izlemeyi-birak => { root.izlemeyi-birak(); }
         aktarimlar: root.aktarimlar;
         dosya-alimi <=> root.dosya-alimi;
+        dosya-klasoru: root.dosya-klasoru;
+        klasor-degistir => { root.klasor-degistir(); }
         dosya-alimi-degistir(a) => { root.dosya-alimi-degistir(a); }
         dosya-gonder(id) => { root.dosya-gonder(id); }
         aktarim-karar(id, k) => { root.aktarim-karar(id, k); }

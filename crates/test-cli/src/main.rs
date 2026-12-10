@@ -121,6 +121,7 @@ async fn main() -> Result<()> {
                 ses_aygitlari: true,
                 dosya_alimi: dosya_al,
                 dosya_klasoru: klasor.unwrap_or_else(oturum::varsayilan_dosya_klasoru),
+                kimlik: None,
             })
             .await
         }
@@ -142,6 +143,7 @@ async fn main() -> Result<()> {
                 ses_aygitlari: false,
                 dosya_alimi: false,
                 dosya_klasoru: cekirdek::oturum::varsayilan_dosya_klasoru(),
+                kimlik: None,
             })
             .await?;
             println!("HAZIR {}", if o.host_mu() { "host" } else { "uye" });
@@ -314,6 +316,7 @@ async fn ses_oz_test(kisi: usize) -> Result<()> {
         ses_aygitlari: false,
         dosya_alimi: false,
         dosya_klasoru: cekirdek::oturum::varsayilan_dosya_klasoru(),
+        kimlik: None,
     };
 
     println!("== {kisi} kişilik oda kuruluyor: {ad}");
